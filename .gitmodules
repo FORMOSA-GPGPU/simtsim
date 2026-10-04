@@ -1,0 +1,38 @@
+[submodule "third-party/fmt"]
+	path = third-party/fmt
+	url = https://github.com/fmtlib/fmt.git
+[submodule "third-party/glm"]
+	path = third-party/glm
+	url = https://github.com/g-truc/glm.git
+[submodule "third-party/elfio"]
+	path = third-party/elfio
+	url = https://github.com/serge1/ELFIO.git
+[submodule "third-party/Catch2"]
+	path = third-party/Catch2
+	url = https://github.com/catchorg/Catch2.git
+[submodule "third-party/argparse"]
+	path = third-party/argparse
+	url = https://github.com/p-ranav/argparse.git
+[submodule "third-party/thread-pool"]
+	path = third-party/thread-pool
+	url = https://github.com/bshoshany/thread-pool.git
+[submodule "third-party/stb"]
+	path = third-party/stb
+	url = https://github.com/nothings/stb.git
+[submodule "third-party/OpenCL-CLHPP"]
+	path = third-party/OpenCL-CLHPP
+	url = https://github.com/KhronosGroup/OpenCL-CLHPP.git
+[submodule "third-party/cgltf"]
+	path = third-party/cgltf
+	url = https://github.com/jkuhlmann/cgltf.git
+[submodule "third-party/softfloat"]
+	path = third-party/softfloat
+	url = https://github.com/ucb-bar/berkeley-softfloat-3.git
+[submodule "third-party/formosa-pocl"]
+	path = third-party/formosa-pocl
+	url = https://github.com/FORMOSA-GPGPU/formosa-pocl.git
+	shallow = true
+[submodule "third-party/formosa-llvm"]
+	path = third-party/formosa-llvm
+	url = https://github.com/FORMOSA-GPGPU/formosa-llvm.git
+	shallow = true

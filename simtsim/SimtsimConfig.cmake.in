@@ -1,0 +1,55 @@
+get_filename_component(_SIMTSIM_PREFIX "${CMAKE_CURRENT_LIST_DIR}/../../../" ABSOLUTE)
+set(_id "${_SIMTSIM_PREFIX}/@CMAKE_INSTALL_INCLUDEDIR@/simtsim-deps")
+
+include("${CMAKE_CURRENT_LIST_DIR}/SoftfloatTargets.cmake")
+include("${CMAKE_CURRENT_LIST_DIR}/FmtTargets.cmake")
+
+if(NOT TARGET elfio::elfio)
+  add_library(elfio::elfio INTERFACE IMPORTED)
+  set_target_properties(elfio::elfio PROPERTIES
+    INTERFACE_INCLUDE_DIRECTORIES "${_id}/elfio"
+  )
+endif()
+
+if(NOT TARGET glm::glm)
+  add_library(glm::glm INTERFACE IMPORTED)
+  set_target_properties(glm::glm PROPERTIES
+    INTERFACE_INCLUDE_DIRECTORIES "${_id}/glm"
+  )
+endif()
+
+if(NOT TARGET thread-pool)
+  add_library(thread-pool INTERFACE IMPORTED)
+  set_target_properties(thread-pool PROPERTIES
+    INTERFACE_INCLUDE_DIRECTORIES "${_id}/thread-pool"
+  )
+endif()
+
+if(NOT TARGET stb)
+  add_library(stb INTERFACE IMPORTED)
+  set_target_properties(stb PROPERTIES
+    INTERFACE_INCLUDE_DIRECTORIES "${_id}/stb"
+  )
+endif()
+
+find_package(CUDAToolkit REQUIRED)
+
+if(NOT TARGET CUDA::cudadevrt)
+  find_library(
+    CUDA_cudadevrt_LIBRARY
+    NAMES cudadevrt
+    HINTS ${CUDAToolkit_LIBRARY_DIR} ${CUDAToolkit_LIBRARY_SEARCH_DIRS}
+  )
+  if(CUDA_cudadevrt_LIBRARY)
+    add_library(CUDA::cudadevrt STATIC IMPORTED)
+    set_target_properties(
+      CUDA::cudadevrt PROPERTIES IMPORTED_LOCATION
+                                 "${CUDA_cudadevrt_LIBRARY}"
+    )
+  endif()
+endif()
+
+include("${CMAKE_CURRENT_LIST_DIR}/SimtsimTargets.cmake")
+
+unset(_id)
+unset(_SIMTSIM_PREFIX)

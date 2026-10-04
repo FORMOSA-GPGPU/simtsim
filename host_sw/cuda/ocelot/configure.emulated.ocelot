@@ -1,0 +1,26 @@
+{
+	ocelot: "ocelot",
+	version: "",
+	trace: {
+		memoryChecker: { enabled: False },
+		raceDetector:  { enabled: False },
+		kernelTimer:   { enabled: False },
+		debugger:      { enabled: False }
+	},
+	cuda: {
+		implementation: "CudaRuntime"
+	},
+	executive: {
+		devices:                  ["emulated"],
+		preferredISA:             "emulated",
+		optimizationLevel:        "none",
+		defaultDeviceID:          0,
+		asynchronousKernelLaunch: False,
+		workerThreadLimit:        1,
+		warpSize:                 1
+	},
+	optimizations: {
+		subkernelSize: 10000,
+		simplifyCFG:   True
+	}
+}

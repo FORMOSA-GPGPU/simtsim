@@ -1,0 +1,929 @@
+diff --git a/ocelot/CMakeLists.txt b/ocelot/CMakeLists.txt
+index 55f2603b..21fecebb 100644
+--- a/ocelot/CMakeLists.txt
++++ b/ocelot/CMakeLists.txt
+@@ -530,7 +530,8 @@ target_link_directories(${PROJECT_NAME}_translator PUBLIC ${${PROJECT_NAME}_LIBR
+ add_library(${PROJECT_NAME}_util STATIC
+ 	src/util/ExtractedDeviceState.cpp
+ 	src/util/OcelotServerConnection.cpp
+-	src/util/RemoteDeviceMessage.cpp)
++	src/util/RemoteDeviceMessage.cpp
++	src/util/TranslationTiming.cpp)
+ set_property(TARGET ${PROJECT_NAME}_util PROPERTY CXX_STANDARD 14)
+ set_property(TARGET ${PROJECT_NAME}_util PROPERTY POSITION_INDEPENDENT_CODE ON)
+ target_compile_definitions(${PROJECT_NAME}_util PRIVATE ${${PROJECT_NAME}_DEFINITIONS})
+diff --git a/ocelot/include/ocelot/cuda/CudaRuntime.h b/ocelot/include/ocelot/cuda/CudaRuntime.h
+index 40ef4d9c..12c7851c 100644
+--- a/ocelot/include/ocelot/cuda/CudaRuntime.h
++++ b/ocelot/include/ocelot/cuda/CudaRuntime.h
+@@ -512,8 +512,10 @@ namespace cuda {
+ 		virtual cudaError_t cudaSetupArgument(const void *arg, size_t size,
+ 			size_t offset);
+ 		virtual cudaError_t cudaLaunch(const char *entry);
++		virtual cudaError_t cudaLaunchKernel(const void *func, dim3 gridDim,
++			dim3 blockDim, void **args, size_t sharedMem, cudaStream_t stream);
+ 		virtual cudaError_t cudaFuncGetAttributes(
+-			struct cudaFuncAttributes *attr, const char *func);
++			struct cudaFuncAttributes *attr, const char *func);
+ 		virtual cudaError_t cudaFuncSetCacheConfig(const char *func,
+ 			enum cudaFuncCache cacheConfig);
+
+diff --git a/ocelot/include/ocelot/cuda/CudaRuntimeInterface.h b/ocelot/include/ocelot/cuda/CudaRuntimeInterface.h
+index 7a4ea777..766d048a 100644
+--- a/ocelot/include/ocelot/cuda/CudaRuntimeInterface.h
++++ b/ocelot/include/ocelot/cuda/CudaRuntimeInterface.h
+@@ -277,7 +277,9 @@ namespace cuda {
+ 		virtual cudaError_t cudaSetupArgument(const void *arg, size_t size,
+ 			size_t offset);
+ 		virtual cudaError_t cudaLaunch(const char *entry);
+-		virtual cudaError_t cudaFuncGetAttributes(struct cudaFuncAttributes *attr,
++		virtual cudaError_t cudaLaunchKernel(const void *func, dim3 gridDim,
++			dim3 blockDim, void **args, size_t sharedMem, cudaStream_t stream);
++		virtual cudaError_t cudaFuncGetAttributes(struct cudaFuncAttributes *attr,
+ 			const char *func);
+ 		virtual cudaError_t cudaFuncSetCacheConfig(const char *func,
+ 			enum cudaFuncCache cacheConfig);
+diff --git a/ocelot/include/ocelot/cuda/cuda_runtime.h b/ocelot/include/ocelot/cuda/cuda_runtime.h
+index c4f6d495..2bde984a 100644
+--- a/ocelot/include/ocelot/cuda/cuda_runtime.h
++++ b/ocelot/include/ocelot/cuda/cuda_runtime.h
+@@ -459,6 +459,20 @@ extern char __cudaInitModule(
+ 	void **fatCubinHandle
+ );
+
++/* Modern (CUDA >= 9) launch ABI. nvcc lowers kernel<<<grid, block>>>(...) into
++   a __cudaPushCallConfiguration() guard around a host stub that pops the same
++   configuration back and calls cudaLaunchKernel(). */
++
++extern void __cudaRegisterFatBinaryEnd(
++	void **fatCubinHandle
++);
++
++extern unsigned __cudaPushCallConfiguration(dim3 gridDim, dim3 blockDim,
++	size_t sharedMem = 0, void *stream = 0);
++
++extern cudaError_t __cudaPopCallConfiguration(dim3 *gridDim, dim3 *blockDim,
++	size_t *sharedMem, void *stream);
++
+ /*******************************************************************************
+ *                                                                              *
+ *                                                                              *
+@@ -651,7 +665,9 @@ extern cudaError_t cudaConfigureCall(dim3 gridDim, dim3 blockDim,
+ extern cudaError_t cudaSetupArgument(const void *arg, size_t size,
+ 	size_t offset);
+ extern cudaError_t cudaLaunch(const char *entry);
+-extern cudaError_t cudaFuncGetAttributes(struct cudaFuncAttributes *attr,
++extern cudaError_t cudaLaunchKernel(const void *func, dim3 gridDim,
++	dim3 blockDim, void **args, size_t sharedMem, cudaStream_t stream);
++extern cudaError_t cudaFuncGetAttributes(struct cudaFuncAttributes *attr,
+ 	const char *func);
+ extern cudaError_t cudaFuncSetCacheConfig(const char *func,
+ 	enum cudaFuncCache cacheConfig);
+diff --git a/ocelot/include/ocelot/executive/CooperativeThreadArray.h b/ocelot/include/ocelot/executive/CooperativeThreadArray.h
+index 84e51a00..357a2245 100644
+--- a/ocelot/include/ocelot/executive/CooperativeThreadArray.h
++++ b/ocelot/include/ocelot/executive/CooperativeThreadArray.h
+@@ -188,7 +188,17 @@ namespace executive {
+ 		ir::PTXU64 getRegAsU64(int threadID, ir::PTXOperand::RegisterType reg);
+
+ 		/*!
+-			Gets a register value
++			Folds the offset of an address operand into an address, wrapping in
++			the width of the address register the way PTX does.
++
++			\param address value read from the address register or immediate
++			\param operand the address operand carrying the offset
++		*/
++		static ir::PTXU64 addressWithOffset(ir::PTXU64 address,
++			const ir::PTXOperand& operand);
++
++		/*!
++			Gets a register value
+
+ 			\param threadID ID of the active thread
+ 			\reg register index
+diff --git a/ocelot/src/cuda/CudaRuntime.cpp b/ocelot/src/cuda/CudaRuntime.cpp
+index c6f0be85..5d0fcee7 100644
+--- a/ocelot/src/cuda/CudaRuntime.cpp
++++ b/ocelot/src/cuda/CudaRuntime.cpp
+@@ -567,7 +567,6 @@ cuda::CudaRuntime::~CudaRuntime() {
+ */
+
+ void** cuda::CudaRuntime::cudaRegisterFatBinary(void *fatCubinHandle) {
+-	size_t handle = 0;
+ 	_lock();
+
+ 	auto id = (void*)fatCubinHandle;
+@@ -585,10 +584,13 @@ void** cuda::CudaRuntime::cudaRegisterFatBinary(void *fatCubinHandle) {
+ 	_modules.emplace(std::make_pair(id, module));
+
+ 	report("Loading module (fatbin) - " << std::hex << fatCubinHandle);
+-
++
+ 	_unlock();
+-
+-	return (void **)handle;
++
++	/* nvcc stores this handle and passes it back to __cudaRegisterFunction()
++	   and friends, which look modules up by it, so it has to be the same value
++	   the module was keyed on. */
++	return (void **)id;
+ }
+
+ /*!
+@@ -2737,6 +2739,84 @@ cudaError_t cuda::CudaRuntime::cudaLaunch(const char *entry) {
+ 	return _setLastError(result);
+ }
+
++/* Entry point of the CUDA 9 and later launch ABI. Unlike cudaSetupArgument(),
++   cudaLaunchKernel() is handed a bare array of pointers with neither sizes nor
++   offsets, so the layout of the parameter block has to be recovered from the
++   arguments of the PTX kernel registered for this entry point. Once the block
++   is filled the launch is the same one cudaLaunch() performs. */
++cudaError_t cuda::CudaRuntime::cudaLaunchKernel(const void *func, dim3 gridDim,
++	dim3 blockDim, void **args, size_t sharedMem, cudaStream_t stream) {
++
++	_lock();
++
++	RegisteredKernelMap::iterator kernel = _kernels.find((void *)func);
++	if (kernel == _kernels.end()) {
++		_unlock();
++		return _setLastError(cudaErrorInvalidDeviceFunction);
++	}
++
++	auto id = kernel->second.id;
++	std::string kernelName = kernel->second.kernel;
++
++	_enumerateDevices();
++	if (_devices.empty()) {
++		_unlock();
++		return _setLastError(cudaErrorNoDevice);
++	}
++
++	ModuleMap::iterator module = _modules.find(id);
++	if (module == _modules.end()) {
++		_unlock();
++		return _setLastError(cudaErrorInvalidDeviceFunction);
++	}
++
++	/* Registering the module here is what parses the PTX and makes the
++	   argument list available. _launchKernel() repeats the call, which is a
++	   no-op once the module is loaded. */
++	try {
++		_registerModule(module);
++	}
++	catch(...) {
++		_unlock();
++		throw;
++	}
++
++	ir::Kernel* k = module->second.getKernel(kernelName);
++	if (k == 0) {
++		_unlock();
++		return _setLastError(cudaErrorInvalidDeviceFunction);
++	}
++
++	std::vector<size_t> sizes;
++	for (ir::Kernel::ParameterVector::const_iterator
++		parameter = k->arguments.begin();
++		parameter != k->arguments.end(); ++parameter) {
++		sizes.push_back(parameter->getSize());
++	}
++
++	_unlock();
++
++	cudaError_t result = cudaConfigureCall(gridDim, blockDim, sharedMem,
++		stream);
++	if (result != cudaSuccess) {
++		return result;
++	}
++
++	/* The offsets used here only have to be distinct and inside the parameter
++	   block; mapParameters() re-lays the block out to the alignment the kernel
++	   expects before the launch. */
++	size_t offset = 0;
++	for (size_t argument = 0; argument != sizes.size(); ++argument) {
++		result = cudaSetupArgument(args[argument], sizes[argument], offset);
++		if (result != cudaSuccess) {
++			return result;
++		}
++		offset += sizes[argument];
++	}
++
++	return _setLastError(_launchKernel(id, kernelName));
++}
++
+ cudaError_t cuda::CudaRuntime::cudaFuncGetAttributes(
+ 	struct cudaFuncAttributes *attr, const char *symbol) {
+ 	cudaError_t result = cudaErrorInvalidDeviceFunction;
+diff --git a/ocelot/src/cuda/CudaRuntimeInterface.cpp b/ocelot/src/cuda/CudaRuntimeInterface.cpp
+index ccc1912b..02ab63b2 100644
+--- a/ocelot/src/cuda/CudaRuntimeInterface.cpp
++++ b/ocelot/src/cuda/CudaRuntimeInterface.cpp
+@@ -655,6 +655,13 @@ cudaError_t cuda::CudaRuntimeInterface::cudaLaunch(const char *entry) {
+ 	return cudaErrorNotYetImplemented;
+ }
+
++cudaError_t cuda::CudaRuntimeInterface::cudaLaunchKernel(const void *func,
++	dim3 gridDim, dim3 blockDim, void **args, size_t sharedMem,
++	cudaStream_t stream) {
++	assert(0 && "unimplemented");
++	return cudaErrorNotYetImplemented;
++}
++
+ cudaError_t cuda::CudaRuntimeInterface::cudaFuncGetAttributes(
+ 	struct cudaFuncAttributes *attr, const char *func) {
+ 	assert(0 && "unimplemented");
+diff --git a/ocelot/src/cuda/FatBinaryPTXLoader.cpp b/ocelot/src/cuda/FatBinaryPTXLoader.cpp
+index 1e3cf26e..b6950162 100644
+--- a/ocelot/src/cuda/FatBinaryPTXLoader.cpp
++++ b/ocelot/src/cuda/FatBinaryPTXLoader.cpp
+@@ -68,7 +68,7 @@ static bool ptxdump_elf_header(fat_elf_header* header, std::string& ptx)
+ 		// Deliver uncompressed PTX right away.
+ 		if (!(entry->flags & COMPRESSED_PTX))
+ 		{
+-			auto ptx = std::string((char*)entry + entry->header_size);
++			ptx = std::string((char*)entry + entry->header_size);
+ 			continue;
+ 		}
+
+diff --git a/ocelot/src/cuda/cuda_runtime.cpp b/ocelot/src/cuda/cuda_runtime.cpp
+index a62523a4..8d7c112c 100644
+--- a/ocelot/src/cuda/cuda_runtime.cpp
++++ b/ocelot/src/cuda/cuda_runtime.cpp
+@@ -93,6 +93,68 @@ char __cudaInitModule(
+ 	return cuda::CudaRuntimeInterface::get()->cudaInitModule(fatCubinHandle);
+ }
+
++/* Registration is complete once every entity callback has run. Ocelot parses
++   the whole fat binary in __cudaRegisterFatBinary(), so there is nothing left
++   to do here. */
++void __cudaRegisterFatBinaryEnd(
++        void **fatCubinHandle) {
++}
++
++/* The launch configuration of the innermost <<<>>> in flight on this thread.
++   nvcc always emits a push immediately followed by the stub that pops it, so a
++   single slot per thread is enough. */
++namespace {
++
++class PendingCallConfiguration {
++public:
++	dim3 gridDim;
++	dim3 blockDim;
++	size_t sharedMem = 0;
++	void *stream = 0;
++	bool valid = false;
++};
++
++thread_local PendingCallConfiguration pendingCallConfiguration;
++
++}
++
++/* Returns 0 when the configuration was accepted, which is the value nvcc's
++   generated code tests before calling the host stub. */
++unsigned __cudaPushCallConfiguration(dim3 gridDim, dim3 blockDim,
++	size_t sharedMem, void *stream) {
++
++	pendingCallConfiguration.gridDim   = gridDim;
++	pendingCallConfiguration.blockDim  = blockDim;
++	pendingCallConfiguration.sharedMem = sharedMem;
++	pendingCallConfiguration.stream    = stream;
++	pendingCallConfiguration.valid     = true;
++
++	return 0;
++}
++
++cudaError_t __cudaPopCallConfiguration(dim3 *gridDim, dim3 *blockDim,
++	size_t *sharedMem, void *stream) {
++
++	if (!pendingCallConfiguration.valid) {
++		return cudaErrorInvalidConfiguration;
++	}
++
++	*gridDim   = pendingCallConfiguration.gridDim;
++	*blockDim  = pendingCallConfiguration.blockDim;
++	*sharedMem = pendingCallConfiguration.sharedMem;
++
++	/* nvcc declares the last parameter as void* but always passes the address
++	   of its own cudaStream_t, which is pointer sized. Ocelot's cudaStream_t
++	   is an int, so write the caller's width here rather than Ocelot's. */
++	if (stream != 0) {
++		*(void **)stream = pendingCallConfiguration.stream;
++	}
++
++	pendingCallConfiguration.valid = false;
++
++	return cudaSuccess;
++}
++
+ /*******************************************************************************
+ *                                                                              *
+ *                                                                              *
+@@ -466,6 +528,12 @@ cudaError_t  cudaLaunch(const char *entry) {
+ 	return cuda::CudaRuntimeInterface::get()->cudaLaunch(entry);
+ }
+
++cudaError_t  cudaLaunchKernel(const void *func, dim3 gridDim, dim3 blockDim,
++	void **args, size_t sharedMem, cudaStream_t stream) {
++	return cuda::CudaRuntimeInterface::get()->cudaLaunchKernel(func, gridDim,
++		blockDim, args, sharedMem, stream);
++}
++
+ cudaError_t  cudaFuncGetAttributes(struct cudaFuncAttributes *attr, const char *func) {
+ 	return cuda::CudaRuntimeInterface::get()->cudaFuncGetAttributes(attr, func);
+ }
+diff --git a/ocelot/src/executive/CooperativeThreadArray.cpp b/ocelot/src/executive/CooperativeThreadArray.cpp
+index 81acd6dd..c7c17543 100644
+--- a/ocelot/src/executive/CooperativeThreadArray.cpp
++++ b/ocelot/src/executive/CooperativeThreadArray.cpp
+@@ -765,6 +765,23 @@ ir::PTXU64 executive::CooperativeThreadArray::getRegAsU64(int threadID,
+ 	return r;
+ }
+
++/*!
++	Folds an address operand's offset into an address.
++
++	Address arithmetic in PTX wraps in the width of the address register, and
++	compilers routinely fold a load or store offset into a register that is
++	negative on its own. In a 32-bit window such as shared memory the sum has
++	to wrap there, before it is widened and added to the base of the window.
++*/
++ir::PTXU64 executive::CooperativeThreadArray::addressWithOffset(
++	ir::PTXU64 address, const ir::PTXOperand& operand) {
++	if (ir::PTXOperand::bytes(operand.type) == 4) {
++		return (ir::PTXU32)((ir::PTXU32)address + (ir::PTXU32)operand.offset);
++	}
++
++	return address + (ir::PTXU64)(ir::PTXS64)operand.offset;
++}
++
+ /*!
+ 	Gets a register value
+
+@@ -1947,14 +1964,12 @@ void executive::CooperativeThreadArray::eval_Atom(CTAContext &context, const ir:
+
+ 			switch (instr.a.addressMode) {
+ 				case ir::PTXOperand::Indirect:
+-					source += instr.a.offset;
+ 				case ir::PTXOperand::Register:
+ 					source += getRegAsU64(threadID, instr.a.reg);
+ 					break;
+ 				case ir::PTXOperand::Address:
+ 				case ir::PTXOperand::Immediate:
+ 					source += instr.a.imm_uint;
+-					source += instr.a.offset;
+ 					break;
+ 				default:
+ 					throw RuntimeException(
+@@ -1962,6 +1977,9 @@ void executive::CooperativeThreadArray::eval_Atom(CTAContext &context, const ir:
+ 						context.PC, instr);
+ 			}
+
++			source = (const char *)addressWithOffset(
++				(ir::PTXU64)source, instr.a);
++
+ 			currentEvent.memory_addresses.push_back((ir::PTXU64)source);
+ 		}
+ 	}
+@@ -1975,14 +1993,12 @@ void executive::CooperativeThreadArray::eval_Atom(CTAContext &context, const ir:
+
+ 		switch (instr.a.addressMode) {
+ 			case ir::PTXOperand::Indirect:
+-				source += instr.a.offset;
+ 			case ir::PTXOperand::Register:
+ 				source += getRegAsU64(threadID, instr.a.reg);
+ 				break;
+ 			case ir::PTXOperand::Address:
+ 			case ir::PTXOperand::Immediate:
+ 				source += instr.a.imm_uint;
+-				source += instr.a.offset;
+ 				break;
+ 			default:
+ 				throw RuntimeException(
+@@ -1990,6 +2006,8 @@ void executive::CooperativeThreadArray::eval_Atom(CTAContext &context, const ir:
+ 					context.PC, instr);
+ 		}
+
++		source = (const char *)addressWithOffset((ir::PTXU64)source, instr.a);
++
+ 		switch (instr.addressSpace) {
+ 			case ir::PTXInstruction::Global:
+ 				{
+@@ -4863,7 +4881,8 @@ void executive::CooperativeThreadArray::eval_Ld(CTAContext &context,
+ 						context.PC, instr);
+ 			}
+
+-			source += instr.a.offset;
++			source = (const char *)addressWithOffset((ir::PTXU64)source,
++				instr.a);
+ 			currentEvent.memory_addresses.push_back((ir::PTXU64)source);
+ 		}
+ 	}
+@@ -4892,7 +4911,8 @@ void executive::CooperativeThreadArray::eval_Ld(CTAContext &context,
+ 					context.PC, instr);
+ 		}
+
+-		source += instr.a.offset;
++		source = (const char *)addressWithOffset((ir::PTXU64)source,
++			instr.a);
+
+ 		switch (instr.addressSpace) {
+ 			case ir::PTXInstruction::Param:
+@@ -5016,7 +5036,8 @@ void executive::CooperativeThreadArray::eval_Ldu(CTAContext &context,
+ 						context.PC, instr);
+ 			}
+
+-			source += instr.a.offset;
++			source = (const char *)addressWithOffset((ir::PTXU64)source,
++				instr.a);
+ 			currentEvent.memory_addresses.push_back((ir::PTXU64)source);
+ 		}
+ 	}
+@@ -5052,7 +5073,8 @@ void executive::CooperativeThreadArray::eval_Ldu(CTAContext &context,
+ 					context.PC, instr);
+ 		}
+
+-		source += instr.a.offset;
++		source = (const char *)addressWithOffset((ir::PTXU64)source,
++			instr.a);
+
+ 		// these should just work if we don't add any offsets to them since
+ 		// it's a generic pointer
+@@ -8626,7 +8648,7 @@ void executive::CooperativeThreadArray::eval_St(CTAContext &context,
+ 						context.PC, instr);
+ 			}
+
+-			source += instr.d.offset;
++			source = (char *)addressWithOffset((ir::PTXU64)source, instr.d);
+
+ 			currentEvent.memory_addresses.push_back((ir::PTXU64)source);
+ 		}
+@@ -8689,7 +8711,7 @@ void executive::CooperativeThreadArray::eval_St(CTAContext &context,
+ 					context.PC, instr);
+ 		}
+
+-		source += instr.d.offset;
++		source = (char *)addressWithOffset((ir::PTXU64)source, instr.d);
+
+ 		switch (instr.addressSpace) {
+ 			case ir::PTXInstruction::Param:
+diff --git a/ocelot/src/ir/LLVMModuleManager.cpp b/ocelot/src/ir/LLVMModuleManager.cpp
+index c502f812..4d7c8fa7 100644
+--- a/ocelot/src/ir/LLVMModuleManager.cpp
++++ b/ocelot/src/ir/LLVMModuleManager.cpp
+@@ -9,6 +9,8 @@
+
+ // Ocelot Includes
+ #include <ocelot/executive/LLVMModuleManager.h>
++#include <ocelot/util/TranslationTiming.h>
++#include <fstream>
+ #include <ocelot/executive/LLVMState.h>
+ #include <ocelot/executive/Device.h>
+
+@@ -900,6 +902,11 @@ static void translate(llvm::Module*& module, ir::PTXKernel& kernel,
+ 	{
+ 		report("   Checking kernel failed, dumping code:\n"
+ 			<< llvmKernel->numberedCode());
++		if(getenv("OCELOT_DUMP_LLVM") != 0)
++		{
++			std::ofstream dump((kernel.name + ".ll").c_str());
++			dump << llvmKernel->code();
++		}
+ 		delete llvmKernel;
+ 		delete module;
+ 		module = 0;
+@@ -1159,9 +1166,14 @@ LLVMModuleManager::KernelAndTranslation::MetaData*
+
+ 	report("Translating PTX");
+
+-	unsigned int barriers = optimizePTX(*_kernel,
+-		_optimizationLevel, _offsetId, _database->getExternalFunctionSet());
+-
++	unsigned int barriers = 0;
++	{
++		util::TranslationTimer timer("ptx_passes");
++		barriers = optimizePTX(*_kernel,
++			_optimizationLevel, _offsetId,
++			_database->getExternalFunctionSet());
++	}
++
+ 	try
+ 	{
+ 		_metadata = generateMetadata(*_kernel, _optimizationLevel);
+@@ -1171,6 +1183,8 @@ LLVMModuleManager::KernelAndTranslation::MetaData*
+ 		setupPTXMemoryReferences(*_kernel, _metadata, *_parent, _device,
+ 			_database->getExternalFunctionSet());
+ 		setupCallTargets(*_kernel, *_database);
++
++		util::TranslationTimer timer("ptx_to_llvm");
+ 		translate(_module, *_kernel, _optimizationLevel,
+ 			_database->getExternalFunctionSet());
+ 	}
+@@ -1183,9 +1197,16 @@ LLVMModuleManager::KernelAndTranslation::MetaData*
+
+ 	try
+ 	{
+-		optimize(*_module, _optimizationLevel);
+-		codegen(_metadata->function, *_module, *_kernel, _device,
+-			_database->getExternalFunctionSet(), *_database);
++		{
++			util::TranslationTimer timer("llvm_optimizer");
++			optimize(*_module, _optimizationLevel);
++		}
++
++		{
++			util::TranslationTimer timer("llvm_codegen");
++			codegen(_metadata->function, *_module, *_kernel, _device,
++				_database->getExternalFunctionSet(), *_database);
++		}
+ 	}
+ 	catch(...)
+ 	{
+@@ -1357,11 +1378,15 @@ void LLVMModuleManager::ModuleDatabase::loadModule(const ir::Module* module,
+
+ 	typedef transforms::SubkernelFormationPass::ExtractKernelsPass Pass;
+ 	Pass pass(config::get().optimizations.subkernelSize);
+-	transforms::PassManager manager(newModule);
+
+-	manager.addPass(&pass);
+-	manager.runOnModule();
+-	manager.releasePasses();
++	{
++		util::TranslationTimer timer("ptx_passes");
++		transforms::PassManager manager(newModule);
++
++		manager.addPass(&pass);
++		manager.runOnModule();
++		manager.releasePasses();
++	}
+
+ 	KernelVector subkernels;
+
+diff --git a/ocelot/src/ir/Module.cpp b/ocelot/src/ir/Module.cpp
+index cf7dabdb..332df15e 100644
+--- a/ocelot/src/ir/Module.cpp
++++ b/ocelot/src/ir/Module.cpp
+@@ -8,6 +8,7 @@
+ #include <ocelot/ir/Module.h>
+ #include <ocelot/ir/PTXKernel.h>
+ #include <ocelot/parser/Parser.h>
++#include <ocelot/util/TranslationTiming.h>
+
+ #include <hydrazine/debug.h>
+ #include <hydrazine/Exception.h>
+@@ -311,6 +312,8 @@ void ir::Module::loadNow() {
+ 		return;
+ 	}
+
++	util::TranslationTimer timer("ptx_parse");
++
+ 	std::stringstream stream( std::move( _ptx ) );
+ 	_ptx.clear();
+
+diff --git a/ocelot/src/translator/PTXToLLVMTranslator.cpp b/ocelot/src/translator/PTXToLLVMTranslator.cpp
+index 3c9c174f..ea5031be 100644
+--- a/ocelot/src/translator/PTXToLLVMTranslator.cpp
++++ b/ocelot/src/translator/PTXToLLVMTranslator.cpp
+@@ -25,6 +25,7 @@
+ // Standard Library Includes
+ #include <climits>
+ #include <limits>
++#include <set>
+
+ // Preprocessor Macros
+ #ifdef __i386__
+@@ -1091,46 +1092,54 @@ void PTXToLLVMTranslator::_translateInstructions()
+ 			phi != block->phis().end(); ++phi )
+ 		{
+ 			ir::LLVMPhi p;
+-			analysis::DataflowGraph::RegisterVector::const_iterator
+-				s = phi->s.begin();
+-			for( ; s != phi->s.end(); ++s )
+-			{
++
++			// LLVM wants exactly one incoming value per predecessor of the
++			// block. The data flow graph instead records the set of registers
++			// that reach the phi, and asking it which block produced one of
++			// them answers with the first predecessor it is alive out of. Two
++			// registers reaching along the same edge therefore name that edge
++			// twice and leave other edges with no value at all. Walk the
++			// predecessors instead and pick the register alive out of each.
++			for( analysis::DataflowGraph::BlockPointerSet::const_iterator
++				predecessor = block->predecessors().begin();
++				predecessor != block->predecessors().end(); ++predecessor )
++			{
++				if( *predecessor == _dfg->begin() ) continue;
++
++				analysis::DataflowGraph::RegisterVector::const_iterator
++					s = phi->s.begin();
++				for( ; s != phi->s.end(); ++s )
++				{
++					if( (*predecessor)->aliveOut().count( *s ) != 0 ) break;
++				}
++
+ 				ir::LLVMPhi::Node node;
+-
+-				auto producer = block->producer( *s );
+-
+-				if(producer == _dfg->end())
++
++				node.label = "%" + (*predecessor)->label();
++
++				std::stringstream stream;
++
++				// Nothing reaching the phi is alive out of this predecessor,
++				// so the value is undefined along that edge. Take it from the
++				// initializer block, which dominates every predecessor.
++				if( s == phi->s.end() )
+ 				{
+-					node.label = "%$OcelotRegisterInitializerBlock";
++					s = phi->s.begin();
+ 					_uninitialized.push_back( *s );
+-					node.reg = s->id;
+-
+-					std::stringstream stream;
+ 					stream << "%ri" << s->id;
+-
+-					node.operand.name = stream.str();
+-					node.operand.type.category
+-						= ir::LLVMInstruction::Type::Element;
+-					node.operand.type.type = _translate( s->type );
+-
+-					p.nodes.push_back( node );
+-					continue;
+ 				}
+ 				else
+ 				{
+-					node.label = "%" + producer->label();
++					stream << "%r" << s->id;
+ 				}
+-
++
+ 				node.reg = s->id;
+
+-				std::stringstream stream;
+-				stream << "%r" << s->id;
+-
+ 				node.operand.name = stream.str();
+-				node.operand.type.category
++				node.operand.type.category
+ 					= ir::LLVMInstruction::Type::Element;
+ 				node.operand.type.type = _translate( s->type );
+-
++
+ 				p.nodes.push_back( node );
+ 			}
+
+@@ -8566,44 +8575,48 @@ ir::LLVMInstruction::Operand PTXToLLVMTranslator::_getLoadOrStorePointer(
+ 			|| o.addressMode == ir::PTXOperand::Immediate );
+
+ 		ir::LLVMInstruction::Operand reg = _translate( o );
+-
+-		// Possibly cast this to a 64-bit address
+-		#ifndef __i386__
+-		if( reg.type.type != ir::LLVMInstruction::I64 )
+-		{
+-			ir::LLVMZext extend;
+-
+-			extend.a = reg;
+-			extend.d = ir::LLVMInstruction::Operand( _tempRegister(),
+-				ir::LLVMInstruction::Type( ir::LLVMInstruction::I64,
+-				ir::LLVMInstruction::Type::Element ) );
+-
+-			_add( extend );
+-
+-			reg = extend.d;
+-		}
+-		#endif
+-
++
++		// Fold the offset in first, at the width of the address register.
++		// PTX address arithmetic wraps there, and compilers routinely fold an
++		// offset into a register that is negative on its own; widening before
++		// the fold turns that into an address far outside the window.
+ 		if( o.offset != 0 )
+ 		{
+ 			ir::LLVMAdd add;
+-
++
+ 			add.d.name = _tempRegister();
+ 			add.d.type.category = ir::LLVMInstruction::Type::Element;
+ 			add.d.type.type = reg.type.type;
+-
++
+ 			add.a = reg;
+-
++
+ 			add.b.type.category = ir::LLVMInstruction::Type::Element;
+ 			add.b.type.type = reg.type.type;
+ 			add.b.constant = true;
+ 			add.b.i64 = o.offset;
+-
++
+ 			_add( add );
+-
++
+ 			reg = add.d;
+ 		}
+-
++
++		// Possibly cast this to a 64-bit address
++		#ifndef __i386__
++		if( reg.type.type != ir::LLVMInstruction::I64 )
++		{
++			ir::LLVMZext extend;
++
++			extend.a = reg;
++			extend.d = ir::LLVMInstruction::Operand( _tempRegister(),
++				ir::LLVMInstruction::Type( ir::LLVMInstruction::I64,
++				ir::LLVMInstruction::Type::Element ) );
++
++			_add( extend );
++
++			reg = extend.d;
++		}
++		#endif
++
+ 		if( space == ir::PTXInstruction::Global
+ 			|| space == ir::PTXInstruction::Generic )
+ 		{
+@@ -8730,9 +8743,15 @@ void PTXToLLVMTranslator::_initializeRegisters()
+ 			ir::LLVMStatement( branch ) );
+ 	}
+
++	// A register can reach more than one phi, or more than one edge of the
++	// same phi, and each of those recorded it here. Define it once.
++	std::set< analysis::DataflowGraph::RegisterId > defined;
++
+ 	for( RegisterVector::const_iterator reg = _uninitialized.begin();
+ 		reg != _uninitialized.end(); ++reg )
+ 	{
++		if( !defined.insert( reg->id ).second ) continue;
++
+ 		ir::LLVMBitcast move;
+
+ 		std::stringstream stream;
+
+diff --git a/ocelot/include/ocelot/util/TranslationTiming.h b/ocelot/include/ocelot/util/TranslationTiming.h
+new file mode 100644
+index 00000000..f7294056
+--- /dev/null
++++ b/ocelot/include/ocelot/util/TranslationTiming.h
+@@ -0,0 +1,47 @@
++/*! \file TranslationTiming.h
++	\brief Wall clock accounting for the stages that turn a PTX module into
++		host machine code.
++*/
++
++#ifndef TRANSLATION_TIMING_H_INCLUDED
++#define TRANSLATION_TIMING_H_INCLUDED
++
++#include <string>
++
++namespace util
++{
++
++/*! \brief Accumulates time per translation stage across a whole process.
++
++	Off unless OCELOT_TRANSLATION_TIMING is set in the environment. The totals
++	are printed once when the process exits, in the same key:nanoseconds form
++	the rest of the measurements use.
++*/
++class TranslationTiming
++{
++public:
++	/*! \brief Is stage accounting turned on for this process? */
++	static bool enabled();
++
++	/*! \brief Adds elapsed time to a named stage. */
++	static void add(const std::string& stage, unsigned long long nanoseconds);
++
++	/*! \brief Prints the accumulated totals. */
++	static void printTotals();
++};
++
++/*! \brief Charges the lifetime of this object to a translation stage. */
++class TranslationTimer
++{
++public:
++	TranslationTimer(const std::string& stage);
++	~TranslationTimer();
++
++private:
++	std::string        _stage;
++	unsigned long long _start;
++};
++
++}
++
++#endif // TRANSLATION_TIMING_H_INCLUDED
+diff --git a/ocelot/src/util/TranslationTiming.cpp b/ocelot/src/util/TranslationTiming.cpp
+new file mode 100644
+index 00000000..101b67c3
+--- /dev/null
++++ b/ocelot/src/util/TranslationTiming.cpp
+@@ -0,0 +1,103 @@
++/*! \file TranslationTiming.cpp
++	\brief Wall clock accounting for the stages that turn a PTX module into
++		host machine code.
++*/
++
++#include <ocelot/util/TranslationTiming.h>
++
++#include <chrono>
++#include <cstdio>
++#include <cstdlib>
++#include <map>
++#include <mutex>
++#include <vector>
++
++namespace
++{
++
++/*! \brief Stages in the order they run, and how they roll up.
++
++	The front end stages together are what SIMTSim reports as its IR phase and
++	the back end stages are its codegen phase, so the two tools can be compared
++	on the same split as well as stage by stage.
++*/
++const char* const frontEndStages[] = {
++	"ptx_parse", "ptx_passes", "ptx_to_llvm", 0 };
++
++const char* const backEndStages[] = {
++	"llvm_optimizer", "llvm_codegen", 0 };
++
++std::mutex mutex;
++std::map<std::string, unsigned long long> totals;
++
++unsigned long long now()
++{
++	return std::chrono::duration_cast<std::chrono::nanoseconds>(
++		std::chrono::steady_clock::now().time_since_epoch()).count();
++}
++
++unsigned long long total(const char* const* stages)
++{
++	unsigned long long sum = 0;
++
++	for(const char* const* stage = stages; *stage != 0; ++stage)
++	{
++		std::map<std::string, unsigned long long>::const_iterator entry =
++			totals.find(*stage);
++		if(entry != totals.end()) sum += entry->second;
++	}
++
++	return sum;
++}
++
++}
++
++bool util::TranslationTiming::enabled()
++{
++	static const bool on = getenv("OCELOT_TRANSLATION_TIMING") != 0
++		&& getenv("OCELOT_TRANSLATION_TIMING")[0] != '0';
++	return on;
++}
++
++void util::TranslationTiming::add(const std::string& stage,
++	unsigned long long nanoseconds)
++{
++	if(!enabled()) return;
++
++	std::lock_guard<std::mutex> lock(mutex);
++
++	static bool registered = false;
++	if(!registered)
++	{
++		registered = true;
++		atexit(printTotals);
++	}
++
++	totals[stage] += nanoseconds;
++}
++
++void util::TranslationTiming::printTotals()
++{
++	std::lock_guard<std::mutex> lock(mutex);
++
++	for(std::map<std::string, unsigned long long>::const_iterator
++		entry = totals.begin(); entry != totals.end(); ++entry)
++	{
++		printf("translation_stage_%s:%llu\n", entry->first.c_str(),
++			entry->second);
++	}
++
++	printf("translation_time_ir:%llu\n", total(frontEndStages));
++	printf("translation_time_codegen:%llu\n", total(backEndStages));
++	fflush(stdout);
++}
++
++util::TranslationTimer::TranslationTimer(const std::string& stage)
++	: _stage(stage), _start(now())
++{
++}
++
++util::TranslationTimer::~TranslationTimer()
++{
++	TranslationTiming::add(_stage, now() - _start);
++}
