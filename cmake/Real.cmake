@@ -68,9 +68,6 @@ install(
   EXPORT SimtsimTargets
   LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
 )
-install(FILES simtsim/core/types.h
-        DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/simtsim/core
-)
 install(FILES simtsim/real.h DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/simtsim)
 install(
   EXPORT SimtsimTargets

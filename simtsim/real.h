@@ -1,6 +1,6 @@
 #pragma once
 
-#include "core/types.h"
+#include <stdint.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -10,7 +10,9 @@ typedef enum {
   SIMTSIM_REAL_FETCH,
   SIMTSIM_REAL_LOAD,
   SIMTSIM_REAL_STORE,
-  SIMTSIM_REAL_ATOMIC
+  SIMTSIM_REAL_ATOMIC,
+  SIMTSIM_REAL_PAYLOAD /* Command processor access to printf metadata or status.
+                        */
 } SimtsimRealAccess;
 
 typedef struct {
@@ -22,29 +24,36 @@ typedef struct {
   void *user;
 } SimtsimRealMemory;
 
+/* Slot zero of the device's work-group, stack and local memory pools. */
 typedef struct {
-  uint64_t mcause, mepc, mtval;
-} SimtsimRealTrap;
+  uint64_t wginfo_addr, wginfo_size;
+  uint64_t stack_base;
+  uint32_t stack_bytes_per_thread;
+  uint64_t local_mem_base, local_mem_size;
+} SimtsimRealResources;
 
 typedef struct {
   uint64_t translated_blocks, native_block_calls, translation_ns;
 } SimtsimRealStats;
 
-/* Synchronously run the already-loaded grid at entry_pc. Each group receives
- * its WGInfo at wginfo_addr. Groups reuse one local-memory slot, z fastest.
- * The SM starts all four lanes of each allocated warp (up to 64 threads).
- * remap_stack interleaves eight-byte elements across all 64 private stacks.
- * The stack size must then be a power of two >= 8, with a 64-stack aligned
- * base. device_cycle optionally carries the sequential device clock across
- * launches. Code and access permissions must stay stable during the call. stats
- * is optional. Returns 0 on success, 1 with the first guest trap after running
- * the grid, or -1 on invalid arguments or engine failure (including barrier
- * deadlock). */
-int simtsim_real_launch_kernel(const SimtsimRealMemory *memory,
-                               uint64_t entry_pc, uint64_t wginfo_addr,
-                               const WGInfo *info, int remap_stack,
-                               uint64_t *device_cycle, SimtsimRealTrap *trap,
-                               SimtsimRealStats *stats);
+enum {
+  SIMTSIM_REAL_SUCCESS = 1,
+  SIMTSIM_REAL_BAD_DIMENSION = 2,
+  SIMTSIM_REAL_EXCEPTION = 3,
+  SIMTSIM_REAL_UNKNOWN_ERROR = 4
+};
+
+/* Synchronously execute one 64-byte FORMOSA Host ABI v3 KernelDispatchPacket.
+ * The caller owns the ring and completion token. The result is a kernel
+ * completion code. A valid nonzero kernel_status receives the first guest
+ * trap (mcause, mepc, mtval), or zeros if no group trapped. Groups run z first
+ * and share a translation cache for this packet. Code and permissions must
+ * stay stable during execution. device_cycle and stats are optional. */
+uint16_t simtsim_real_dispatch_packet(const SimtsimRealMemory *memory,
+                                      const SimtsimRealResources *resources,
+                                      const void *packet,
+                                      uint64_t *device_cycle,
+                                      SimtsimRealStats *stats);
 
 #ifdef __cplusplus
 }

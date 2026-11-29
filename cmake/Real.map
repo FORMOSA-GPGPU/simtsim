@@ -1,4 +1,4 @@
 {
-  global: simtsim_real_launch_kernel;
+  global: simtsim_real_dispatch_packet;
   local: *;
 };

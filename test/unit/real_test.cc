@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -26,29 +27,46 @@ void expect(const char *what, uint64_t got, uint64_t wanted) {
 }
 
 constexpr unsigned slot = 0x40;
+constexpr unsigned status_addr = 0x20;
 struct Kernel {
-  explicit Kernel(Image &image, unsigned threads = 1, uint64_t args = data)
+  explicit Kernel(Image &image, uint16_t threads = 1, uint64_t args = data)
       : memory{reinterpret_cast<uint8_t *>(image.data()), sizeof(image),
-               nullptr, nullptr},
-        grid{.dim = 1,
-             .local_size = {threads, 1, 1},
-             .num_groups = {1, 1, 1},
-             .num_threads = threads,
-             .kargs = args} {}
-
-  int launch(uint64_t pc = entry, bool remap = false,
-             uint64_t *clock = nullptr) {
-    return simtsim_real_launch_kernel(&memory, pc, slot, &grid, remap, clock,
-                                      &trap, &stats);
+               nullptr, nullptr} {
+    put16(0, 1);  // kernel dispatch header
+    put16(2, 1);  // one dimension
+    put16(4, threads);
+    for (unsigned off : {6, 8, 12, 14, 16}) put16(off, 1);
+    put64(32, args);
+    put64(48, status_addr);
+  }
+  void put16(unsigned off, uint16_t value) {
+    std::memcpy(packet + off, &value, sizeof(value));
+  }
+  void put64(unsigned off, uint64_t value) {
+    std::memcpy(packet + off, &value, sizeof(value));
+  }
+  uint16_t launch(uint64_t pc = entry, uint64_t *clock = nullptr) {
+    put64(24, pc);
+    return simtsim_real_dispatch_packet(&memory, &resources, packet, clock,
+                                        &stats);
+  }
+  struct Trap {
+    uint64_t mcause, mepc, mtval;
+  };
+  Trap trap() const {
+    Trap value;
+    std::memcpy(&value, memory.backing + status_addr, sizeof(value));
+    return value;
   }
   SimtsimRealMemory memory;
-  WGInfo grid;
-  SimtsimRealTrap trap{};
+  SimtsimRealResources resources{slot, 128, 0, 0, 0, 0};
   SimtsimRealStats stats{};
+  uint8_t packet[64]{};
 };
 
 void run(Image &image, unsigned threads = 1) {
-  expect("kernel status", Kernel(image, threads).launch(), 0);
+  expect("kernel status", Kernel(image, threads).launch(),
+         SIMTSIM_REAL_SUCCESS);
 }
 
 void upload(Image &image, uint32_t pc, const std::vector<uint32_t> &words) {
@@ -78,8 +96,8 @@ void test_code_lifetime() {
   upload(mem, target, {addi(2, 0, 37), sw(2, 1, 4), ecall});
   Kernel kernel(mem);
   auto launch = [&](unsigned groups) {
-    kernel.grid.num_groups[0] = groups;
-    expect("kernel status", kernel.launch(), 0);
+    kernel.put16(12, groups);
+    expect("kernel status", kernel.launch(), SIMTSIM_REAL_SUCCESS);
     return kernel.stats;
   };
   const auto first = launch(1);
@@ -106,15 +124,17 @@ void test_grid_trap_order() {
           0x00229293, 0x002282b3, sw(3, 5, 4),  // append id to the arrival log
           0x00219193, addi(3, 3, 1), 0x0001a383, ecall});  // lw from 4*id + 1
   Kernel kernel(mem);
-  kernel.grid.dim = 3;
-  kernel.grid.num_groups[0] = kernel.grid.num_groups[2] = 2;
-  expect("kernel trap", kernel.launch(), 1);
-  expect("first group fault", kernel.trap.mtval, 1);
+  kernel.put16(2, 3);
+  kernel.put16(12, 2);
+  kernel.put16(16, 2);
+  expect("kernel trap", kernel.launch(), SIMTSIM_REAL_EXCEPTION);
+  expect("first group fault", kernel.trap().mtval, 1);
   expect("all groups ran despite faults", mem[data / 4], 4);
   for (unsigned i = 0; i < 4; ++i)
     expect("z advances first", mem[data / 4 + 1 + i], i);
-  kernel.memory.size = slot + sizeof(WGInfo) - 1;
-  expect("WGInfo slot exceeds backing", kernel.launch(), -1);
+  kernel.memory.size = slot + 127;
+  expect("WGInfo slot exceeds backing", kernel.launch(),
+         SIMTSIM_REAL_UNKNOWN_ERROR);
 }
 
 void test_work_items() {
@@ -265,11 +285,11 @@ void test_stack_remap() {
           addi(2, 2, 1), sw(2, 1, 8), ecall});
   auto launch = [&](uint32_t pointer, uint32_t threads, uint32_t stack_bytes) {
     Kernel kernel(mem, threads, pointer);
-    kernel.grid.stack_base = stack;
-    kernel.grid.stack_size = per_thread;
-    expect("stack write",
-           kernel.launch(threads == 1 ? single_entry : entry, stack_bytes != 0),
-           0);
+    kernel.resources.stack_base = stack;
+    kernel.resources.stack_bytes_per_thread = per_thread;
+    if (stack_bytes) kernel.put16(2, 1 | 8);
+    expect("stack write", kernel.launch(threads == 1 ? single_entry : entry),
+           SIMTSIM_REAL_SUCCESS);
   };
   launch(stack, slots, per_thread);
   // The second 8-byte elements of all 64 private stacks fill a 512-byte row.
@@ -298,7 +318,7 @@ void test_barrier_deadlock() {
   upload(mem, entry, {csr(0xfc0, 2, 5, 0), 0x00028463, barrier, ecall});
   for (unsigned threads : {6, 8, 12})
     expect("exited warp at work-group barrier", Kernel(mem, threads).launch(),
-           -1);
+           SIMTSIM_REAL_UNKNOWN_ERROR);
   // A single partial warp exits without any peers waiting for it.
   run(mem, 3);
 }
@@ -309,7 +329,7 @@ void test_device_clock() {
   uint64_t second_device_cycle = 0;
   auto launch = [&](uint64_t *clock) {
     Kernel kernel(mem);
-    expect("clock dispatch", kernel.launch(entry, false, clock), 0);
+    expect("clock dispatch", kernel.launch(entry, clock), SIMTSIM_REAL_SUCCESS);
     expect("new dispatch compiled its own native block",
            kernel.stats.translated_blocks, 1);
     uint64_t observed;
@@ -430,6 +450,69 @@ int allow_except(void *user, uint64_t addr, uint32_t,
   return access != denied->mode || addr != denied->address;
 }
 
+void test_packet_abi() {
+  alignas(8) Image mem{};
+  upload(mem, entry, {ecall});
+  Kernel kernel(mem, 2);
+  kernel.resources = {slot, 128, 0x1000, 64, 0x2000, 256};
+  kernel.put16(2, 3 | 4);  // three dimensions, printf prefix
+  kernel.put16(6, 3);
+  kernel.put16(8, 4);
+  kernel.put16(10, 193);
+  kernel.put16(14, 2);
+  for (int i = 0; i < 3; ++i) kernel.put16(18 + 2 * i, 0x100 + i);
+  constexpr uint64_t trampoline = 0x12345678abcdef00;
+  kernel.put64(40, trampoline);
+  kernel.put64(56, UINT64_MAX);  // opaque token, never a guest pointer
+  const uint64_t meta[] = {0x1122334455667788, 0x8877665544332211,
+                           0xdeadbeef0000002a};
+  std::memcpy(&mem[data / 4], meta, sizeof(meta));
+  std::memset(&mem[status_addr / 4], 0xff, 24);
+  expect("v3 success", kernel.launch(), 1);
+  const uint32_t dimensions[] = {3, 0, 1, 0,     2,     3,     4,
+                                 1, 2, 1, 0x100, 0x101, 0x102, 24};
+  expect("WGInfo dimensions and final group",
+         std::memcmp(&mem[slot / 4], dimensions, sizeof(dimensions)), 0);
+  const uint64_t tail[] = {trampoline, data + 24, 0x1000,  64, 0x2000,
+                           193,        meta[0],   meta[1], 42};
+  expect("WGInfo trampoline, kargs and stack",
+         std::memcmp(&mem[(slot + 56) / 4], tail, 28), 0);
+  // Offset 84 is ABI padding after stack_size.
+  expect("WGInfo local memory and printf",
+         std::memcmp(&mem[(slot + 88) / 4], tail + 4, 40), 0);
+  const uint64_t zero[3]{};
+  expect("all status words cleared",
+         std::memcmp(&mem[status_addr / 4], zero, sizeof(zero)), 0);
+
+  for (const auto [offset, value] :
+       {std::pair{2, 0}, {2, 17}, {4, 0}, {4, 65}, {10, 257}, {12, 0}}) {
+    Kernel bad = kernel;
+    bad.put16(offset, value);
+    std::memset(&mem[status_addr / 4], 0xff, 24);
+    expect("bad packet dimensions or flags", bad.launch(), 2);
+    expect("rejected kernel clears status",
+           std::memcmp(&mem[status_addr / 4], zero, 24), 0);
+    expect("rejected kernel never executed", bad.stats.native_block_calls, 0);
+  }
+  // CP payload access has a different address map from guest load/store.
+  Denied denied{SIMTSIM_REAL_PAYLOAD, data};
+  kernel.memory.validate = allow_except;
+  kernel.memory.user = &denied;
+  expect("printf outside payload", kernel.launch(), 4);
+  kernel.put16(2, 3);  // ordinary kernarg needs no CP payload access
+  expect("no printf prefix", kernel.launch(), 1);
+  denied.address = status_addr;
+  mem[status_addr / 4] = 0xfeed;
+  expect("status outside payload", kernel.launch(), 4);
+  expect("invalid status not written", mem[status_addr / 4], 0xfeed);
+  kernel.put64(48, UINT64_MAX - 8);
+  expect("status crosses backing", kernel.launch(), 4);
+  kernel.put64(48, 0);
+  expect("guest trap without status storage", kernel.launch(entry + 2), 3);
+  kernel.put16(0, 6);  // memory copy packet is owned by the caller
+  expect("wrong packet header", kernel.launch(), 4);
+}
+
 void test_fp_comparisons() {
   for (bool single : {true, false}) {
     const uint64_t one = single ? 0x3f800000 : 0x3ff0000000000000;
@@ -501,8 +584,8 @@ void test_traps() {
     Kernel kernel(mem, 1, test.address);
     kernel.memory.validate = allow_except;
     kernel.memory.user = &test.denied;
-    expect("guest trap status", kernel.launch(test.pc), 1);
-    const auto &trap = kernel.trap;
+    expect("guest trap status", kernel.launch(test.pc), SIMTSIM_REAL_EXCEPTION);
+    const auto &trap = kernel.trap();
     expect("mcause", trap.mcause, test.cause);
     expect("mepc", trap.mepc, test.epc);
     expect("mtval", trap.mtval, test.tval);
@@ -514,8 +597,8 @@ void test_traps() {
   upload(mem, entry,
          {info, kargs, csr(0xf14, 2, 2, 0), 0x00010463, sw(0, 1, 1), ecall});
   Kernel kernel(mem);
-  expect("padding hart store fault", kernel.launch(), 1);
-  const auto &trap = kernel.trap;
+  expect("padding hart store fault", kernel.launch(), SIMTSIM_REAL_EXCEPTION);
+  const auto &trap = kernel.trap();
   expect("padding hart mcause", trap.mcause, 6);
   expect("padding hart mepc", trap.mepc, entry + 16);
   expect("padding hart mtval", trap.mtval, data + 1);
@@ -525,6 +608,7 @@ void test_traps() {
 int main() {
   test_code_lifetime();
   test_grid_trap_order();
+  test_packet_abi();
   test_work_items();
   test_atomic_barrier_clock();
   test_atomic_edges();

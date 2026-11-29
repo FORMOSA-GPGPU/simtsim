@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <bit>
 #include <chrono>
+#include <cstddef>
 #include <cstdio>
 #include <cstring>
 #include <optional>
@@ -21,6 +22,34 @@ namespace {
 
 static_assert(NUM_THREADS == 4);
 constexpr uint32_t threads_per_sm = 16 * NUM_THREADS;
+
+// FORMOSA Host ABI v3. Snapshot the caller's packet before touching guest
+// memory. The command processor owns completion_token at offset 56.
+struct KernelPacket {
+  uint16_t header, flags, local_size[3], local_mem_size;
+  uint16_t num_groups[3], global_offset[3];
+  uint64_t entry, kargs, trampoline, status, completion_token;
+};
+struct Trap {
+  uint64_t mcause, mepc, mtval;
+};
+struct PrintfMeta {
+  uint64_t buffer, position;
+  uint32_t capacity, reserved;
+};
+static_assert(std::endian::native == std::endian::little);
+static_assert(sizeof(KernelPacket) == 64 &&
+              offsetof(KernelPacket, entry) == 24);
+static_assert(sizeof(Trap) == 24 && sizeof(PrintfMeta) == 24);
+static_assert(sizeof(WGInfo) == 0x80 && offsetof(WGInfo, stack_base) == 0x48 &&
+              offsetof(WGInfo, printf_buffer) == 0x68);
+
+bool valid_access(const SimtsimRealMemory &memory, uint64_t address,
+                  uint32_t width, SimtsimRealAccess access) {
+  return address <= memory.size && width <= memory.size - address &&
+         (!memory.validate ||
+          memory.validate(memory.user, address, width, access));
+}
 
 template <typename T>
 T checked(llvm::Expected<T> result) {
@@ -90,12 +119,6 @@ struct Dispatch : SimtsimRealMemory {
             jit->getDataLayout().getGlobalPrefix())));
   }
 
-  bool valid_access(uint64_t addr, uint32_t width,
-                    SimtsimRealAccess access) const {
-    return addr <= size && width <= size - addr &&
-           (!validate || validate(user, addr, width, access));
-  }
-
   static uint8_t *checked_address(Warp *w, uint32_t lane, uint64_t addr,
                                   uint32_t width, uint32_t access) {
     const auto &dispatch = *static_cast<ScheduledWarp *>(w)->dispatch;
@@ -103,7 +126,7 @@ struct Dispatch : SimtsimRealMemory {
     w->remap_stack_addr(&physical);
     const bool misaligned = (addr & (width - 1)) != 0;
     const auto kind = static_cast<SimtsimRealAccess>(access);
-    if (!misaligned && dispatch.valid_access(physical, width, kind)) {
+    if (!misaligned && valid_access(dispatch, physical, width, kind)) {
       return dispatch.backing + physical;
     }
     if (kind == SIMTSIM_REAL_LOAD) {
@@ -131,7 +154,7 @@ struct Dispatch : SimtsimRealMemory {
       if (addr == pc) {
         word = first_word;
       } else {
-        if (!valid_access(addr, 4, SIMTSIM_REAL_FETCH)) return false;
+        if (!valid_access(*this, addr, 4, SIMTSIM_REAL_FETCH)) return false;
         word = instruction(addr);
       }
       return true;
@@ -148,7 +171,7 @@ struct Dispatch : SimtsimRealMemory {
   }
 
   int run(uint64_t pc, uint64_t wginfo, uint32_t threads,
-          const StackRemapper &remap, SimtsimRealTrap &trap) {
+          const StackRemapper &remap, Trap &trap) {
     warps.clear();
     warps.resize((uint64_t{threads} + NUM_THREADS - 1) / NUM_THREADS);
     uint64_t tid = 0;
@@ -185,7 +208,8 @@ struct Dispatch : SimtsimRealMemory {
         uint64_t entry = w.pc(lane);
         auto it = cache.find(entry);
         if (it == cache.end() &&
-            ((entry & 3) || !valid_access(entry, 4, SIMTSIM_REAL_FETCH))) {
+            ((entry & 3) ||
+             !valid_access(*this, entry, 4, SIMTSIM_REAL_FETCH))) {
           trap = {entry & 3 ? INSTRUCTION_ADDRESS_MISALIGNED
                             : INSTRUCTION_ACCESS_FAULT,
                   entry, entry};
@@ -225,65 +249,106 @@ struct Dispatch : SimtsimRealMemory {
   SimtsimRealStats stats{};
 };
 
+uint16_t run_packet(const KernelPacket &packet, const SimtsimRealMemory &memory,
+                    const SimtsimRealResources &resources, uint64_t &clock,
+                    Trap &trap, SimtsimRealStats *stats) {
+  constexpr uint16_t dimension = 3, printf_meta = 4, stack_remap = 8;
+  WGInfo info{};
+  info.dim = packet.flags & dimension;
+  const uint64_t threads = uint64_t{packet.local_size[0]} *
+                           packet.local_size[1] * packet.local_size[2];
+  if (!info.dim || (packet.flags & ~(dimension | printf_meta | stack_remap)) ||
+      !threads || threads > threads_per_sm ||
+      std::ranges::find(packet.num_groups, 0) != std::end(packet.num_groups) ||
+      packet.local_mem_size > resources.local_mem_size)
+    return SIMTSIM_REAL_BAD_DIMENSION;
+
+  const auto slot = resources.wginfo_addr;
+  if (resources.wginfo_size < sizeof(info) || (slot & 7) ||
+      !valid_access(memory, slot, sizeof(info), SIMTSIM_REAL_STORE))
+    return SIMTSIM_REAL_UNKNOWN_ERROR;
+  std::ranges::copy(packet.local_size, info.local_size);
+  std::ranges::copy(packet.num_groups, info.num_groups);
+  std::ranges::copy(packet.global_offset, info.global_offset);
+  info.num_threads = threads;
+  info.trampoline = packet.trampoline;
+  info.kargs = packet.kargs;
+  info.stack_base = resources.stack_base;
+  info.stack_size = resources.stack_bytes_per_thread;
+  info.local_mem_base = resources.local_mem_base;
+  info.local_mem_size = packet.local_mem_size;
+  if (packet.flags & printf_meta) {
+    PrintfMeta meta;
+    if (!valid_access(memory, info.kargs, sizeof(meta), SIMTSIM_REAL_PAYLOAD))
+      return SIMTSIM_REAL_UNKNOWN_ERROR;
+    std::memcpy(&meta, memory.backing + info.kargs, sizeof(meta));
+    info.kargs += sizeof(meta);
+    info.printf_buffer = meta.buffer;
+    info.printf_buffer_position = meta.position;
+    info.printf_buffer_capacity = meta.capacity;
+  }
+
+  StackRemapper remap;
+  if (packet.flags & stack_remap) {
+    uint64_t length = uint64_t{threads_per_sm} * info.stack_size;
+    if (!std::has_single_bit(info.stack_size) || info.stack_size < 8 ||
+        (info.stack_base & (length - 1)))
+      return SIMTSIM_REAL_UNKNOWN_ERROR;
+    remap.enable = true;
+    remap.stack_group_size = threads_per_sm;
+    remap.stack_start = info.stack_base;
+    remap.stack_end = info.stack_base + length - 1;
+    remap.stack_size_per_thread = info.stack_size;
+    remap.init();
+  }
+
+  Dispatch dispatch(memory, clock);
+  bool trapped = false;
+  int result = execute_loaded_kernel(
+      packet.entry, slot, memory.backing, memory.size, info, 0,
+      GroupOrder::ZFirst, [&](auto entry, auto addr, auto count) {
+        Trap fault{};
+        int rc = dispatch.run(entry, addr, count, remap, fault);
+        if (rc > 0 && !trapped) {
+          trap = fault;
+          trapped = true;
+        }
+        return rc;
+      });
+  if (stats) *stats = dispatch.stats;
+  if (result < 0) return SIMTSIM_REAL_UNKNOWN_ERROR;
+  return trapped ? SIMTSIM_REAL_EXCEPTION : SIMTSIM_REAL_SUCCESS;
+}
+
 }  // namespace
 
-int simtsim_real_launch_kernel(const SimtsimRealMemory *memory, uint64_t pc,
-                               uint64_t slot, const WGInfo *info,
-                               int remap_stack, uint64_t *device_cycle,
-                               SimtsimRealTrap *trap, SimtsimRealStats *stats) {
-  if (!trap) return -1;
-  *trap = {};
+uint16_t simtsim_real_dispatch_packet(const SimtsimRealMemory *memory,
+                                      const SimtsimRealResources *resources,
+                                      const void *bytes, uint64_t *device_cycle,
+                                      SimtsimRealStats *stats) {
   if (stats) *stats = {};
   if (!memory || !memory->backing ||
       (reinterpret_cast<uintptr_t>(memory->backing) & 7) ||
-      memory->size > PTRDIFF_MAX || !info || !info->dim || info->dim > 3 ||
-      (slot & 7) || slot > memory->size ||
-      sizeof(*info) > memory->size - slot ||
-      (memory->validate && !memory->validate(memory->user, slot, sizeof(*info),
-                                             SIMTSIM_REAL_STORE)))
-    return -1;
-  uint32_t threads = 1;
-  for (int i = 0; i < 3; ++i) {
-    if (!info->num_groups[i] || !info->local_size[i] ||
-        info->local_size[i] > threads_per_sm / threads)
-      return -1;
-    threads *= info->local_size[i];
-  }
-  if (threads != info->num_threads) return -1;
-  StackRemapper remap;
-  if (remap_stack) {
-    uint64_t length = uint64_t{threads_per_sm} * info->stack_size;
-    if (!std::has_single_bit(info->stack_size) || info->stack_size < 8 ||
-        (info->stack_base & (length - 1)))
-      return -1;
-    remap.enable = true;
-    remap.stack_group_size = threads_per_sm;
-    remap.stack_start = info->stack_base;
-    remap.stack_end = info->stack_base + length - 1;
-    remap.stack_size_per_thread = info->stack_size;
-    remap.init();
-  }
+      memory->size > PTRDIFF_MAX || !resources || !bytes)
+    return SIMTSIM_REAL_UNKNOWN_ERROR;
+  KernelPacket packet;
+  std::memcpy(&packet, bytes, sizeof(packet));
+  if (packet.header != 1 ||
+      (packet.status && !valid_access(*memory, packet.status, sizeof(Trap),
+                                      SIMTSIM_REAL_PAYLOAD)))
+    return SIMTSIM_REAL_UNKNOWN_ERROR;
+
+  Trap trap{};
+  uint64_t private_clock = 0;
+  uint16_t result = SIMTSIM_REAL_UNKNOWN_ERROR;
   try {
-    uint64_t private_cycle = 0;
-    Dispatch dispatch(*memory, device_cycle ? *device_cycle : private_cycle);
-    bool trapped = false;
-    WGInfo grid = *info;
-    std::fill_n(grid.wg_id, 3, 0);
-    int result = execute_loaded_kernel(
-        pc, slot, memory->backing, memory->size, grid, 0, GroupOrder::ZFirst,
-        [&](auto entry, auto addr, auto count) {
-          SimtsimRealTrap fault{};
-          int rc = dispatch.run(entry, addr, count, remap, fault);
-          if (rc > 0 && !trapped) {
-            *trap = fault;
-            trapped = true;
-          }
-          return rc;
-        });
-    if (stats) *stats = dispatch.stats;
-    return result;
+    result =
+        run_packet(packet, *memory, *resources,
+                   device_cycle ? *device_cycle : private_clock, trap, stats);
   } catch (const std::exception &e) {
     std::fprintf(stderr, "SIMTSim REAL execution failed: %s\n", e.what());
-    return -1;
   }
+  if (packet.status)
+    std::memcpy(memory->backing + packet.status, &trap, sizeof(trap));
+  return result;
 }
