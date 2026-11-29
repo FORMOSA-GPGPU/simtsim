@@ -153,7 +153,6 @@ struct SimtsimAotDispatch final : IF_MEM {
       for (int i = 0; i < NUM_THREADS; ++i, ++tid) {
         w.pc(i) = pc;
         w.mhartid(i) = tid;
-        w.bmask()[i] = w.dmask()[i] = tid >= threads;
       }
     }
     for (;;) {

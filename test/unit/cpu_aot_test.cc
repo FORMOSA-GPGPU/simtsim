@@ -101,13 +101,18 @@ void test_work_items() {
   alignas(8) Image mem{};
   constexpr unsigned threads = 6;
   constexpr unsigned stride = 64;
+  constexpr unsigned rows = data + 128;
   constexpr std::array<unsigned, 13> ids{0xbd0, 0xbd1, 0xbd2, 0xbc0, 0xbf0,
                                          0xbf1, 0xbf2, 0xbf4, 0xbf5, 0xbf6,
                                          0xbf8, 0xbf9, 0xbfa};
   std::vector<uint32_t> words{
-      info,       csr(0xf14, 2, 5, 0), csr(0xfd0, 2, 6, 0),
+      info,         csr(0xf14, 2, 5, 0),     csr(0xfd0, 2, 6, 0),
       0x00629393,  // slli x7, x5, 6       (thread's result row)
-      0x007083b3,  // add x7, x1, x7
+      0x007083b3,   addi(7, 7, rows - data), csr(0xfc2, 2, 9, 0),
+      sw(9, 7, 56),  // record entry mask for every hart
+      0x0340a403,    // lw x8, 52(x1) (WGInfo.num_threads)
+      0x0082e463,    // bltu x5, x8, .+8
+      ecall,         // padding lanes exit in guest code
   };
   for (unsigned i = 0; i < ids.size(); ++i) {
     // Only lane 0 writes the ten warp-wide registers. Every active lane
@@ -125,17 +130,24 @@ void test_work_items() {
   words.push_back(sw(9, 7, 4 * ids.size()));
   words.push_back(ecall);
   upload(mem, entry, words);
-  mem[(data + threads * stride) / 4] = 0xfeed;
+  mem[(data + 52) / 4] = threads;
+  for (unsigned tid = threads; tid < 8; ++tid)
+    mem[(rows + tid * stride) / 4] = 0xfeed;
   run(create(mem), threads);
-  for (unsigned tid = 0; tid < threads; ++tid) {
-    const auto row = (data + tid * stride) / 4;
+  for (unsigned tid = 0; tid < 8; ++tid) {
+    const auto row = (rows + tid * stride) / 4;
+    expect("all physical lanes start at entry", mem[row + 56 / 4], 0xf);
+    if (tid >= threads) {
+      expect("padding hart exited before the payload", mem[row], 0xfeed);
+      continue;
+    }
     for (unsigned i = 0; i < ids.size(); ++i) {
       const unsigned writer = i < 3 ? tid : tid - tid % 4;
       expect("work-item CSR", mem[row + i], writer + i + 1);
     }
     expect("hardware lanes in partial warp", mem[row + ids.size()], 4);
   }
-  expect("inactive tail lane", mem[(data + threads * stride) / 4], 0xfeed);
+  expect("no third warp launched", mem[(rows + 8 * stride + 56) / 4], 0);
 }
 
 void test_atomic_barrier_clock() {
@@ -149,12 +161,12 @@ void test_atomic_barrier_clock() {
           sw(2, 7, 4), csr(0xc00, 2, 6, 0),
           0x0062b333,  // sltu x6, x5, x6
           sw(6, 7, 8), csr(0xb02, 2, 6, 0), sw(6, 7, 128), ecall});
-  run(create(mem), 6);
-  expect("atomic increments", mem[data / 4], 6);
+  run(create(mem), 8);
+  expect("atomic increments", mem[data / 4], 8);
   const auto retired = mem[(data + 128) / 4];
   expect("warp retired instructions", retired > 0, true);
-  for (unsigned tid = 0; tid < 6; ++tid) {
-    expect("barrier visibility", mem[data / 4 + 1 + 2 * tid], 6);
+  for (unsigned tid = 0; tid < 8; ++tid) {
+    expect("barrier visibility", mem[data / 4 + 1 + 2 * tid], 8);
     expect("advancing guest cycle", mem[data / 4 + 2 + 2 * tid], 1);
     expect("per-warp minstret", mem[(data + 128 + 8 * tid) / 4], retired);
   }
@@ -180,13 +192,15 @@ void test_atomic_edges() {
                      uint64_t operand, uint64_t compare, uint64_t expected) {
       alignas(8) Image mem{};
       const uint32_t amo = (funct5 << 27) | (word ? 0x0020a1af : 0x0020b1af);
-      upload(mem, entry,
-             {info,
-              0x0080b103,        // ld x2, 8(x1) (operand)
-              0x0100b183,        // ld x3, 16(x1) (expected for CAS)
-              amo | 0x06000000,  // amo.aqrl x3, x2, (x1)
-              0x0030bc23,        // sd x3, 24(x1) (returned old value)
-              ecall});
+      upload(
+          mem, entry,
+          {csr(0xf14, 2, 4, 0), 0x00020463, ecall,  // only hart 0 runs the AMO
+           info,
+           0x0080b103,        // ld x2, 8(x1) (operand)
+           0x0100b183,        // ld x3, 16(x1) (expected for CAS)
+           amo | 0x06000000,  // amo.aqrl x3, x2, (x1)
+           0x0030bc23,        // sd x3, 24(x1) (returned old value)
+           ecall});
       std::array<uint64_t, 4> row{neighbor | initial, upper_operand | operand,
                                   compare, 0};
       std::memcpy(&mem[data / 4], row.data(), sizeof(row));
@@ -217,7 +231,9 @@ void test_stack_remap() {
   constexpr uint32_t slots = 64;
   constexpr uint32_t per_thread = 64;
   constexpr uint32_t end = stack + slots * per_thread;
+  constexpr uint32_t single_entry = entry - 12;
   alignas(8) Image mem{};
+  upload(mem, single_entry, {csr(0xf14, 2, 4, 0), 0x00020463, ecall});
   upload(mem, entry,
          {info, csr(0xf14, 2, 2, 0),
           0x00611193,  // slli x3, x2, 6 (64-byte private stack per lane)
@@ -227,8 +243,9 @@ void test_stack_remap() {
   SimtsimAotTrap trap{};
   auto launch = [&](uint32_t pointer, uint32_t threads, uint32_t stack_bytes) {
     expect("stack write",
-           simtsim_aot_run_workgroup(dispatch.get(), entry, pointer, threads,
-                                     stack, stack_bytes, &trap),
+           simtsim_aot_run_workgroup(
+               dispatch.get(), threads == 1 ? single_entry : entry, pointer,
+               threads, stack, stack_bytes, &trap),
            0);
   };
   launch(stack, slots, per_thread);
@@ -323,7 +340,7 @@ void test_rounding_and_flags() {
           sw(6, 1, 36),
           0x1851f053,
           ecall});  // leave DZ set on lane 0
-  for (unsigned lane = 0; lane < 2; ++lane) {
+  for (unsigned lane = 0; lane < 4; ++lane) {
     auto *row = &mem[(data + lane * 64) / 4];
     row[0] = lane ? 0 : 3;           // RNE, RUP
     row[1] = 0x3f800000;             // 1.0f
@@ -331,8 +348,8 @@ void test_rounding_and_flags() {
     row[3] = lane ? 0x3f800000 : 0;  // 1.0f, 0.0f
   }
   for (int dispatch = 0; dispatch < 2; ++dispatch) {
-    run(create(mem), 2);
-    for (unsigned lane = 0; lane < 2; ++lane) {
+    run(create(mem), 4);
+    for (unsigned lane = 0; lane < 4; ++lane) {
       const auto *row = &mem[(data + lane * 64) / 4];
       expect("initial fcsr", row[4], 0);
       expect("lane rounding mode", row[5], lane ? 0x3f800000 : 0x3f800001);
@@ -475,6 +492,19 @@ void test_traps() {
     expect("mtval", trap.mtval, test.tval);
     expect("following store suppressed", mem[data / 4 + 2], 0xfeed);
   }
+
+  // A padding hart can fault if guest startup lets it reach a misaligned store.
+  alignas(8) Image mem{};
+  upload(mem, entry,
+         {info, csr(0xf14, 2, 2, 0), 0x00010463, sw(0, 1, 1), ecall});
+  auto dispatch = create(mem);
+  SimtsimAotTrap trap{};
+  expect("padding hart store fault",
+         simtsim_aot_run_workgroup(dispatch.get(), entry, data, 1, 0, 0, &trap),
+         1);
+  expect("padding hart mcause", trap.mcause, 6);
+  expect("padding hart mepc", trap.mepc, entry + 12);
+  expect("padding hart mtval", trap.mtval, data + 1);
 }
 }  // namespace
 

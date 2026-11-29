@@ -48,7 +48,10 @@ SimtsimAotDispatch *simtsim_aot_create_with_clock(uint8_t *backing,
                                                   uint64_t *device_cycle);
 void simtsim_aot_destroy(SimtsimAotDispatch *dispatch);
 
-/* The SM has 16 four-lane warps and accepts 1 to 64 threads per work-group.
+/* threads is the logical work-group size (1 to 64). The SM starts every lane
+ * of each allocated four-lane warp at entry_pc, with consecutive mhartid
+ * values starting at zero. Guest startup uses WGInfo.num_threads to retire
+ * padding lanes before they enter the kernel body.
  * Zero stack_bytes_per_thread disables remapping. Otherwise the SM interleaves
  * eight-byte elements across all 64 private stacks, even in partial groups.
  * The per-thread stack size must be a power of two of at least eight bytes.

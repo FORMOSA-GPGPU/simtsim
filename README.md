@@ -52,6 +52,11 @@ Consumers include `<simtsim/cpu_aot.h>` and link `simtsim::cpu_aot` from
 `find_package(Simtsim CONFIG REQUIRED)`. Point `CMAKE_PREFIX_PATH` at the
 installation when configuring the consumer.
 
+The work-group thread count determines how many four-lane warps to launch.
+Every lane in those warps starts at the entry PC. FORMOSA guest startup reads
+`mhartid` and `WGInfo.num_threads` so that padding lanes exit before running
+the OpenCL kernel body.
+
 ### Native Toolchain
 
 Build Formosa LLVM, bootstrap SIMTSIM, and build PoCL using the provided scripts:
