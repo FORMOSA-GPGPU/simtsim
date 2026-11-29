@@ -84,6 +84,10 @@ void register_aot_helpers(llvm::orc::LLJIT &jit) {
 
   REGISTER_AOT_HELPER(aot_remap_addr);
   REGISTER_AOT_HELPER(aot_checked_address);
+  for (const auto &helper : loaded_fp_helpers()) {
+    symbols[mangle(helper.name)] =
+        llvm::orc::ExecutorSymbolDef::fromPtr(helper.execute);
+  }
   REGISTER_AOT_HELPER(aot_gfx_rop);
   REGISTER_AOT_HELPER(aot_gfx_tex);
 

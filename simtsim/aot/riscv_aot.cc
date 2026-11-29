@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "aot_helper_registry.h"
+#include "aot_softfloat_helper.h"
 #include "decode.h"
 #include "execute.h"
 #include "fmt/core.h"
@@ -805,7 +806,7 @@ llvm::Value *AOTBuilder::build_gpr_read_i32(llvm::Value *warp, int thread,
 void AOTBuilder::build_gpr_write_f32(llvm::Value *warp, int thread, int gpr,
                                      llvm::Value *val) {
   llvm::Value *val_32 = builder_->CreateBitCast(val, i32);
-  llvm::Value *val_64 = builder_->CreateZExt(val_32, i64);
+  llvm::Value *val_64 = builder_->CreateIntCast(val_32, i64, loaded_code_);
   build_gpr_write(warp, thread, gpr, val_64);
 }
 
@@ -1922,7 +1923,8 @@ void AOTBuilder::build_fsgnj_s(llvm::Function *func, const RVInstr &instr) {
         builder_->CreateAnd(rs2, builder_->getInt32(0x80000000));
     llvm::Value *mag = builder_->CreateAnd(rs1, builder_->getInt32(0x7FFFFFFF));
     llvm::Value *res = builder_->CreateOr(sign, mag);
-    build_gpr_write(warp, i, instr.rd(), res);
+    build_gpr_write(warp, i, instr.rd(),
+                    builder_->CreateIntCast(res, i64, loaded_code_));
     build_pc_normal_update(warp, i);
   });
 }
@@ -1936,7 +1938,8 @@ void AOTBuilder::build_fsgnjn_s(llvm::Function *func, const RVInstr &instr) {
                                             builder_->getInt32(0x80000000));
     llvm::Value *mag = builder_->CreateAnd(rs1, builder_->getInt32(0x7FFFFFFF));
     llvm::Value *res = builder_->CreateOr(sign, mag);
-    build_gpr_write(warp, i, instr.rd(), res);
+    build_gpr_write(warp, i, instr.rd(),
+                    builder_->CreateIntCast(res, i64, loaded_code_));
     build_pc_normal_update(warp, i);
   });
 }
@@ -1950,103 +1953,83 @@ void AOTBuilder::build_fsgnjx_s(llvm::Function *func, const RVInstr &instr) {
                                             builder_->getInt32(0x80000000));
     llvm::Value *mag = builder_->CreateAnd(rs1, builder_->getInt32(0x7FFFFFFF));
     llvm::Value *res = builder_->CreateOr(sign, mag);
-    build_gpr_write(warp, i, instr.rd(), res);
+    build_gpr_write(warp, i, instr.rd(),
+                    builder_->CreateIntCast(res, i64, loaded_code_));
     build_pc_normal_update(warp, i);
+  });
+}
+
+void AOTBuilder::accrue_invalid(llvm::Value *warp, int lane, llvm::Value *a,
+                                llvm::Value *b, unsigned classes) {
+  if (!loaded_code_) return;
+  auto *invalid = builder_->CreateOr(builder_->createIsFPClass(a, classes),
+                                     builder_->createIsFPClass(b, classes));
+  auto *flags = builder_->CreateSelect(invalid, builder_->getInt32(16), i32_0);
+  build_fcsr_write(warp, lane,
+                   builder_->CreateOr(build_fcsr_read(warp, lane), flags));
+}
+
+void AOTBuilder::build_fminmax(llvm::Function *func, const RVInstr &instr,
+                               bool single, bool maximum) {
+  auto *warp = get_warp_ptr(func);
+  auto read = single ? &AOTBuilder::build_gpr_read_f32
+                     : &AOTBuilder::build_gpr_read_f64;
+  auto write = single ? &AOTBuilder::build_gpr_write_f32
+                      : &AOTBuilder::build_gpr_write_f64;
+  build_for_active_threads_loop_unroll(func, [&](int lane) {
+    auto *a = (this->*read)(warp, lane, instr.rs1());
+    auto *b = (this->*read)(warp, lane, instr.rs2());
+    auto *a_nan = builder_->createIsFPClass(a, llvm::fcNan);
+    auto *b_nan = builder_->createIsFPClass(b, llvm::fcNan);
+    // minimum/maximum orders -0 below +0. RISC-V selects the numeric operand
+    // for a single NaN and returns a positive canonical NaN for two NaNs.
+    auto *ordered =
+        maximum ? builder_->CreateMaximum(a, b) : builder_->CreateMinimum(a, b);
+    auto *res = builder_->CreateSelect(
+        a_nan, b, builder_->CreateSelect(b_nan, a, ordered));
+    res = builder_->CreateSelect(builder_->CreateAnd(a_nan, b_nan),
+                                 single ? f32_nan : f64_nan, res);
+    accrue_invalid(warp, lane, a, b, llvm::fcSNan);
+    (this->*write)(warp, lane, instr.rd(), res);
+    build_pc_normal_update(warp, lane);
+  });
+}
+
+void AOTBuilder::build_fcmp(llvm::Function *func, const RVInstr &instr,
+                            bool single, llvm::CmpInst::Predicate predicate) {
+  auto *warp = get_warp_ptr(func);
+  auto read = single ? &AOTBuilder::build_gpr_read_f32
+                     : &AOTBuilder::build_gpr_read_f64;
+  build_for_active_threads_loop_unroll(func, [&](int lane) {
+    auto *a = (this->*read)(warp, lane, instr.rs1());
+    auto *b = (this->*read)(warp, lane, instr.rs2());
+    auto *cmp = builder_->CreateFCmp(predicate, a, b);
+    accrue_invalid(
+        warp, lane, a, b,
+        predicate == llvm::CmpInst::FCMP_OEQ ? llvm::fcSNan : llvm::fcNan);
+    build_gpr_write(warp, lane, instr.rd(), builder_->CreateZExt(cmp, i64));
+    build_pc_normal_update(warp, lane);
   });
 }
 
 void AOTBuilder::build_fmin_s(llvm::Function *func, const RVInstr &instr) {
-  llvm::Value *warp = get_warp_ptr(func);
-  build_for_active_threads_loop_unroll(func, [&](int i) {
-    llvm::Value *rs1 = build_gpr_read_f32(warp, i, instr.rs1());
-    llvm::Value *rs2 = build_gpr_read_f32(warp, i, instr.rs2());
-    llvm::Value *rs1_is_nan = builder_->CreateFCmpUNO(rs1, rs1, "rs1.is_nan");
-    llvm::Value *rs2_is_nan = builder_->CreateFCmpUNO(rs2, rs2, "rs2.is_nan");
-    llvm::Value *rs1_lt_rs2 = builder_->CreateFCmpULT(rs1, rs2, "rs1.lt.rs2");
-    llvm::Value *rs1_eq_rs2 = builder_->CreateFCmpUEQ(rs1, rs2, "rs1.eq.rs2");
-    llvm::Value *rs1_bits = build_gpr_read_i32(warp, i, instr.rs1());
-    llvm::Value *rs1_sign = builder_->CreateICmpNE(
-        builder_->CreateAnd(rs1_bits, builder_->getInt32(0x80000000u)), i32_0,
-        "rs1.sign");
-
-    llvm::Value *nan_cond = builder_->CreateAnd(rs1_is_nan, rs2_is_nan);
-
-    llvm::Value *rs1_cond0 = rs1_lt_rs2;
-    llvm::Value *rs1_cond1 = builder_->CreateAnd(rs1_eq_rs2, rs1_sign);
-    llvm::Value *rs1_cond2 = rs2_is_nan;
-    llvm::Value *rs1_cond = builder_->CreateOr(rs1_cond0, rs1_cond1);
-    rs1_cond = builder_->CreateOr(rs1_cond, rs1_cond2, "fmin.rs1.cond");
-
-    llvm::Value *res = builder_->CreateSelect(rs1_cond, rs1, rs2);
-    res = builder_->CreateSelect(nan_cond, f32_nan, res, "fmin.val");
-    build_gpr_write_f32(warp, i, instr.rd(), res);
-    build_pc_normal_update(warp, i);
-  });
+  build_fminmax(func, instr, true, false);
 }
 
 void AOTBuilder::build_fmax_s(llvm::Function *func, const RVInstr &instr) {
-  llvm::Value *warp = get_warp_ptr(func);
-  build_for_active_threads_loop_unroll(func, [&](int i) {
-    llvm::Value *rs1 = build_gpr_read_f32(warp, i, instr.rs1());
-    llvm::Value *rs2 = build_gpr_read_f32(warp, i, instr.rs2());
-    llvm::Value *rs1_is_nan = builder_->CreateFCmpUNO(rs1, rs1, "rs1.is_nan");
-    llvm::Value *rs2_is_nan = builder_->CreateFCmpUNO(rs2, rs2, "rs2.is_nan");
-    llvm::Value *rs2_lte_rs1 = builder_->CreateFCmpULT(rs2, rs1, "rs2.lte.rs1");
-    llvm::Value *rs1_eq_rs2 = builder_->CreateFCmpUEQ(rs1, rs2, "rs1.eq.rs2");
-    llvm::Value *rs2_bits = build_gpr_read_i32(warp, i, instr.rs2());
-    llvm::Value *rs2_sign = builder_->CreateICmpNE(
-        builder_->CreateAnd(rs2_bits, builder_->getInt32(0x80000000u)), i32_0,
-        "rs2.sign");
-
-    llvm::Value *nan_cond = builder_->CreateAnd(rs1_is_nan, rs2_is_nan);
-
-    llvm::Value *rs1_cond0 = rs2_lte_rs1;
-    llvm::Value *rs1_cond1 = builder_->CreateAnd(rs1_eq_rs2, rs2_sign);
-    llvm::Value *rs1_cond2 = rs2_is_nan;
-    llvm::Value *rs1_cond = builder_->CreateOr(rs1_cond0, rs1_cond1);
-    rs1_cond = builder_->CreateOr(rs1_cond, rs1_cond2, "fmax.rs1.cond");
-
-    llvm::Value *res = builder_->CreateSelect(rs1_cond, rs1, rs2);
-    res = builder_->CreateSelect(nan_cond, f32_nan, res, "fmax.val");
-    build_gpr_write_f32(warp, i, instr.rd(), res);
-    build_pc_normal_update(warp, i);
-  });
+  build_fminmax(func, instr, true, true);
 }
 
 void AOTBuilder::build_feq_s(llvm::Function *func, const RVInstr &instr) {
-  llvm::Value *warp = get_warp_ptr(func);
-  build_for_active_threads_loop_unroll(func, [&](int i) {
-    llvm::Value *rs1 = build_gpr_read_f32(warp, i, instr.rs1());
-    llvm::Value *rs2 = build_gpr_read_f32(warp, i, instr.rs2());
-    llvm::Value *cmp = builder_->CreateFCmpUEQ(rs1, rs2, "feq.cmp");
-    llvm::Value *res = builder_->CreateZExt(cmp, i64);
-    build_gpr_write(warp, i, instr.rd(), res);
-    build_pc_normal_update(warp, i);
-  });
+  build_fcmp(func, instr, true, llvm::CmpInst::FCMP_OEQ);
 }
 
 void AOTBuilder::build_flt_s(llvm::Function *func, const RVInstr &instr) {
-  llvm::Value *warp = get_warp_ptr(func);
-  build_for_active_threads_loop_unroll(func, [&](int i) {
-    llvm::Value *rs1 = build_gpr_read_f32(warp, i, instr.rs1());
-    llvm::Value *rs2 = build_gpr_read_f32(warp, i, instr.rs2());
-    llvm::Value *cmp = builder_->CreateFCmpOLT(rs1, rs2, "flt.cmp");
-    llvm::Value *res = builder_->CreateZExt(cmp, i64);
-    build_gpr_write(warp, i, instr.rd(), res);
-    build_pc_normal_update(warp, i);
-  });
+  build_fcmp(func, instr, true, llvm::CmpInst::FCMP_OLT);
 }
 
 void AOTBuilder::build_fle_s(llvm::Function *func, const RVInstr &instr) {
-  llvm::Value *warp = get_warp_ptr(func);
-  build_for_active_threads_loop_unroll(func, [&](int i) {
-    llvm::Value *rs1 = build_gpr_read_f32(warp, i, instr.rs1());
-    llvm::Value *rs2 = build_gpr_read_f32(warp, i, instr.rs2());
-    llvm::Value *cmp = builder_->CreateFCmpOLE(rs1, rs2, "fle.cmp");
-    llvm::Value *res = builder_->CreateZExt(cmp, i64);
-    build_gpr_write(warp, i, instr.rd(), res);
-    build_pc_normal_update(warp, i);
-  });
+  build_fcmp(func, instr, true, llvm::CmpInst::FCMP_OLE);
 }
 
 void AOTBuilder::build_fclass_s(llvm::Function *func, const RVInstr &instr) {
@@ -2981,99 +2964,23 @@ void AOTBuilder::build_fsgnjx_d(llvm::Function *func, const RVInstr &instr) {
 }
 
 void AOTBuilder::build_fmin_d(llvm::Function *func, const RVInstr &instr) {
-  llvm::Value *warp = get_warp_ptr(func);
-  build_for_active_threads_loop_unroll(func, [&](int i) {
-    llvm::Value *rs1 = build_gpr_read_f64(warp, i, instr.rs1());
-    llvm::Value *rs2 = build_gpr_read_f64(warp, i, instr.rs2());
-    llvm::Value *rs1_is_nan = builder_->CreateFCmpUNO(rs1, rs1, "rs1.is_nan");
-    llvm::Value *rs2_is_nan = builder_->CreateFCmpUNO(rs2, rs2, "rs2.is_nan");
-    llvm::Value *rs1_lt_rs2 = builder_->CreateFCmpULT(rs1, rs2, "rs1.lt.rs2");
-    llvm::Value *rs1_eq_rs2 = builder_->CreateFCmpUEQ(rs1, rs2, "rs1.eq.rs2");
-    llvm::Value *rs1_bits = build_gpr_read(warp, i, instr.rs1());
-    llvm::Value *rs1_sign = builder_->CreateICmpNE(
-        builder_->CreateAnd(rs1_bits,
-                            builder_->getInt64(0x8000000000000000ULL)),
-        i64_0, "rs1.sign");
-
-    llvm::Value *nan_cond = builder_->CreateAnd(rs1_is_nan, rs2_is_nan);
-
-    llvm::Value *rs1_cond0 = rs1_lt_rs2;
-    llvm::Value *rs1_cond1 = builder_->CreateAnd(rs1_eq_rs2, rs1_sign);
-    llvm::Value *rs1_cond2 = rs2_is_nan;
-    llvm::Value *rs1_cond = builder_->CreateOr(rs1_cond0, rs1_cond1);
-    rs1_cond = builder_->CreateOr(rs1_cond, rs1_cond2, "fmin.rs1.cond");
-
-    llvm::Value *res = builder_->CreateSelect(rs1_cond, rs1, rs2);
-    res = builder_->CreateSelect(nan_cond, f64_nan, res, "fmin.val");
-    build_gpr_write_f64(warp, i, instr.rd(), res);
-    build_pc_normal_update(warp, i);
-  });
+  build_fminmax(func, instr, false, false);
 }
 
 void AOTBuilder::build_fmax_d(llvm::Function *func, const RVInstr &instr) {
-  llvm::Value *warp = get_warp_ptr(func);
-  build_for_active_threads_loop_unroll(func, [&](int i) {
-    llvm::Value *rs1 = build_gpr_read_f64(warp, i, instr.rs1());
-    llvm::Value *rs2 = build_gpr_read_f64(warp, i, instr.rs2());
-    llvm::Value *rs1_is_nan = builder_->CreateFCmpUNO(rs1, rs1, "rs1.is_nan");
-    llvm::Value *rs2_is_nan = builder_->CreateFCmpUNO(rs2, rs2, "rs2.is_nan");
-    llvm::Value *rs2_lte_rs1 = builder_->CreateFCmpULT(rs2, rs1, "rs2.lte.rs1");
-    llvm::Value *rs1_eq_rs2 = builder_->CreateFCmpUEQ(rs1, rs2, "rs1.eq.rs2");
-    llvm::Value *rs2_bits = build_gpr_read(warp, i, instr.rs2());
-    llvm::Value *rs2_sign = builder_->CreateICmpNE(
-        builder_->CreateAnd(rs2_bits,
-                            builder_->getInt64(0x8000000000000000ULL)),
-        i64_0, "rs2.sign");
-
-    llvm::Value *nan_cond = builder_->CreateAnd(rs1_is_nan, rs2_is_nan);
-
-    llvm::Value *rs1_cond0 = rs2_lte_rs1;
-    llvm::Value *rs1_cond1 = builder_->CreateAnd(rs1_eq_rs2, rs2_sign);
-    llvm::Value *rs1_cond2 = rs2_is_nan;
-    llvm::Value *rs1_cond = builder_->CreateOr(rs1_cond0, rs1_cond1);
-    rs1_cond = builder_->CreateOr(rs1_cond, rs1_cond2, "fmax.rs1.cond");
-
-    llvm::Value *res = builder_->CreateSelect(rs1_cond, rs1, rs2);
-    res = builder_->CreateSelect(nan_cond, f64_nan, res, "fmax.val");
-    build_gpr_write_f64(warp, i, instr.rd(), res);
-    build_pc_normal_update(warp, i);
-  });
+  build_fminmax(func, instr, false, true);
 }
 
 void AOTBuilder::build_feq_d(llvm::Function *func, const RVInstr &instr) {
-  llvm::Value *warp = get_warp_ptr(func);
-  build_for_active_threads_loop_unroll(func, [&](int i) {
-    llvm::Value *rs1 = build_gpr_read_f64(warp, i, instr.rs1());
-    llvm::Value *rs2 = build_gpr_read_f64(warp, i, instr.rs2());
-    llvm::Value *cmp = builder_->CreateFCmpUEQ(rs1, rs2, "feq.cmp");
-    llvm::Value *res = builder_->CreateZExt(cmp, i64);
-    build_gpr_write(warp, i, instr.rd(), res);
-    build_pc_normal_update(warp, i);
-  });
+  build_fcmp(func, instr, false, llvm::CmpInst::FCMP_OEQ);
 }
 
 void AOTBuilder::build_flt_d(llvm::Function *func, const RVInstr &instr) {
-  llvm::Value *warp = get_warp_ptr(func);
-  build_for_active_threads_loop_unroll(func, [&](int i) {
-    llvm::Value *rs1 = build_gpr_read_f64(warp, i, instr.rs1());
-    llvm::Value *rs2 = build_gpr_read_f64(warp, i, instr.rs2());
-    llvm::Value *cmp = builder_->CreateFCmpOLT(rs1, rs2, "flt.cmp");
-    llvm::Value *res = builder_->CreateZExt(cmp, i64);
-    build_gpr_write(warp, i, instr.rd(), res);
-    build_pc_normal_update(warp, i);
-  });
+  build_fcmp(func, instr, false, llvm::CmpInst::FCMP_OLT);
 }
 
 void AOTBuilder::build_fle_d(llvm::Function *func, const RVInstr &instr) {
-  llvm::Value *warp = get_warp_ptr(func);
-  build_for_active_threads_loop_unroll(func, [&](int i) {
-    llvm::Value *rs1 = build_gpr_read_f64(warp, i, instr.rs1());
-    llvm::Value *rs2 = build_gpr_read_f64(warp, i, instr.rs2());
-    llvm::Value *cmp = builder_->CreateFCmpOLE(rs1, rs2, "fle.cmp");
-    llvm::Value *res = builder_->CreateZExt(cmp, i64);
-    build_gpr_write(warp, i, instr.rd(), res);
-    build_pc_normal_update(warp, i);
-  });
+  build_fcmp(func, instr, false, llvm::CmpInst::FCMP_OLE);
 }
 
 void AOTBuilder::build_fclass_d(llvm::Function *func, const RVInstr &instr) {
@@ -3440,6 +3347,53 @@ static bool valid_compute_encoding(const RVInstr &inst, uint32_t word) {
   return true;
 }
 
+bool AOTBuilder::build_loaded_rounded_fp(llvm::Function *func,
+                                         const RVInstr &inst, uint32_t word,
+                                         uint64_t pc) {
+  auto helpers = loaded_fp_helpers();
+  auto it =
+      std::find_if(helpers.begin(), helpers.end(), [&](const auto &helper) {
+        return helper.type == inst.type();
+      });
+  if (it == helpers.end()) return false;
+
+  auto *warp = get_warp_ptr(func);
+  auto *callee =
+      get_or_create_helper(it->name, i64, {ptrt, i32, i64, i64, i64});
+  llvm::BasicBlock *invalid = nullptr;
+  if (inst.rm() == 7) {
+    auto *resume = builder_->GetInsertBlock();
+    invalid = llvm::BasicBlock::Create(*context_, "invalid.frm", func);
+    builder_->SetInsertPoint(invalid);
+    build_mcause_write(warp, builder_->getInt64(ILLEGAL_INSTRUCTION));
+    build_mepc_write(warp, builder_->getInt64(pc));
+    build_mtval_write(warp, builder_->getInt64(word));
+    builder_->CreateRet(
+        build_ret_exec_result(func, ExecResult::State::EXCEPTIONED, i64_0));
+    builder_->SetInsertPoint(resume);
+  }
+  build_for_active_threads_loop_unroll(func, [&](int lane) {
+    auto *fcsr = get_fcsr_ptr(warp, lane);
+    llvm::Value *rm = builder_->getInt32(inst.rm());
+    if (invalid) {
+      rm = builder_->CreateLShr(builder_->CreateLoad(i32, fcsr), 5);
+      auto *valid = llvm::BasicBlock::Create(*context_, "valid.frm", func);
+      builder_->CreateCondBr(builder_->CreateICmpUGT(rm, builder_->getInt32(4)),
+                             invalid, valid);
+      builder_->SetInsertPoint(valid);
+    }
+    auto *a = build_gpr_read(warp, lane, inst.rs1());
+    auto *b =
+        it->operands >= 2 ? build_gpr_read(warp, lane, inst.rs2()) : i64_0;
+    auto *c =
+        it->operands == 3 ? build_gpr_read(warp, lane, inst.rs3()) : i64_0;
+    auto *value = builder_->CreateCall(callee, {fcsr, rm, a, b, c});
+    build_gpr_write(warp, lane, inst.rd(), value);
+    build_pc_normal_update(warp, lane);
+  });
+  return true;
+}
+
 bool AOTBuilder::build_loaded_special(llvm::Function *func, const RVInstr &inst,
                                       uint32_t word, uint64_t pc) {
   auto *warp = get_warp_ptr(func);
@@ -3474,7 +3428,18 @@ bool AOTBuilder::build_loaded_special(llvm::Function *func, const RVInstr &inst,
     });
     return true;
   }
-  if (valid_compute_encoding(inst, word)) return false;
+  if (valid_compute_encoding(inst, word)) {
+    switch (word & 0x7f) {
+      case 0x43:
+      case 0x47:
+      case 0x4b:
+      case 0x4f:
+      case 0x53:
+        return build_loaded_rounded_fp(func, inst, word, pc);
+      default:
+        return false;
+    }
+  }
   build_mcause_write(warp, builder_->getInt64(ILLEGAL_INSTRUCTION));
   build_mepc_write(warp, builder_->getInt64(pc));
   build_mtval_write(warp, builder_->getInt64(word));

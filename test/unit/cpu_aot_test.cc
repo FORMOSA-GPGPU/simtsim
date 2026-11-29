@@ -158,16 +158,58 @@ void test_atomic_barrier_clock() {
     expect("advancing guest cycle", mem[data / 4 + 2 + 2 * tid], 1);
     expect("per-warp minstret", mem[(data + 128 + 8 * tid) / 4], retired);
   }
+}
 
-  constexpr uint32_t cas = 0x2820a1af;  // amocas.w x3, x2, (x1)
-  mem[data / 4] = 7;
-  upload(mem, entry,
-         {info, addi(3, 0, 7), addi(2, 0, 9), cas, sw(3, 1, 4), addi(3, 0, 8),
-          addi(2, 0, 11), cas, sw(3, 1, 8), ecall});
-  run(create(mem));
-  expect("matching AMOCAS previous value", mem[data / 4 + 1], 7);
-  expect("nonmatching AMOCAS previous value", mem[data / 4 + 2], 9);
-  expect("nonmatching AMOCAS preserves stored value", mem[data / 4], 9);
+void test_atomic_edges() {
+  for (const bool word : {true, false}) {
+    const uint64_t sign = uint64_t{1} << (word ? 31 : 63);
+    const uint64_t positive = sign - 1;
+    const uint64_t neighbor = word ? 0xdeadbeef00000000 : 0;
+    const uint64_t upper_operand = word ? 0x1234567800000000 : 0;
+    // Exercise both sides of the sign boundary, each as destination and source.
+    struct Case {
+      const char *name;
+      unsigned funct5;
+      uint64_t expected;
+    };
+    const Case cases[] = {{"amomin", 0x10, sign},
+                          {"amomax", 0x14, positive},
+                          {"amominu", 0x18, positive},
+                          {"amomaxu", 0x1c, sign}};
+    auto check = [&](const char *name, unsigned funct5, uint64_t initial,
+                     uint64_t operand, uint64_t compare, uint64_t expected) {
+      alignas(8) Image mem{};
+      const uint32_t amo = (funct5 << 27) | (word ? 0x0020a1af : 0x0020b1af);
+      upload(mem, entry,
+             {info,
+              0x0080b103,        // ld x2, 8(x1) (operand)
+              0x0100b183,        // ld x3, 16(x1) (expected for CAS)
+              amo | 0x06000000,  // amo.aqrl x3, x2, (x1)
+              0x0030bc23,        // sd x3, 24(x1) (returned old value)
+              ecall});
+      std::array<uint64_t, 4> row{neighbor | initial, upper_operand | operand,
+                                  compare, 0};
+      std::memcpy(&mem[data / 4], row.data(), sizeof(row));
+      run(create(mem));
+      std::memcpy(row.data(), &mem[data / 4], sizeof(row));
+      char label[48];
+      std::snprintf(label, sizeof(label), "%s.%c stored value", name,
+                    word ? 'w' : 'd');
+      expect(label, row[0], neighbor | expected);
+      std::snprintf(label, sizeof(label), "%s.%c returned value", name,
+                    word ? 'w' : 'd');
+      const bool extend = word && (initial & sign);
+      expect(label, row[3], extend ? initial | 0xffffffff00000000 : initial);
+    };
+    for (const auto &test : cases) {
+      check(test.name, test.funct5, sign, positive, 0, test.expected);
+      check(test.name, test.funct5, positive, sign, 0, test.expected);
+    }
+    // CAS.W ignores the upper compare bits; CAS.D must compare all 64 bits.
+    check("amocas match", 5, sign, positive, upper_operand | sign, positive);
+    const uint64_t mismatch = word ? (sign ^ 1) : (sign ^ (uint64_t{1} << 32));
+    check("amocas mismatch", 5, sign, positive, mismatch, sign);
+  }
 }
 
 void test_stack_remap() {
@@ -210,28 +252,140 @@ void test_stack_remap() {
   }
 }
 
-void test_division_edges() {
+void test_barrier_deadlock() {
   alignas(8) Image mem{};
-  const uint64_t min_int64 = uint64_t{1} << 63;
-  std::memcpy(&mem[data / 4], &min_int64, sizeof(min_int64));
+  // csrr x5,xwid; beqz x5,exit; fsa.bar 0,0; exit: ecall
+  upload(mem, entry, {csr(0xfc0, 2, 5, 0), 0x00028463, barrier, ecall});
+  auto dispatch = create(mem);
+  SimtsimAotTrap trap{};
+  for (unsigned threads : {6, 8, 12}) {
+    expect("exited warp at work-group barrier",
+           simtsim_aot_run_workgroup(dispatch.get(), entry, data, threads, 0, 0,
+                                     &trap),
+           -1);
+  }
+  // A single partial warp exits without any peers waiting for it.
+  run(dispatch, 3);
+}
+
+void test_device_clock() {
+  alignas(8) Image mem{};
+  uint64_t device_cycle = 1000;
+  uint64_t second_device_cycle = 0;
+  auto launch = [&](uint64_t *clock) {
+    Dispatch dispatch(
+        simtsim_aot_create_with_clock(reinterpret_cast<uint8_t *>(mem.data()),
+                                      sizeof(mem), nullptr, nullptr, clock),
+        simtsim_aot_destroy);
+    run(dispatch);
+    expect("new dispatch compiled its own native block",
+           simtsim_aot_stats(dispatch.get()).translated_blocks, 1);
+    uint64_t observed;
+    std::memcpy(&observed, &mem[data / 4], sizeof(observed));
+    return observed;
+  };
+  upload(mem, entry, {info, csr(0xc00, 2, 5, 0), 0x0050b023, ecall});
+  const auto first = launch(&device_cycle);
+  expect("initial cycle comes from device", first > 1000, true);
+  const auto saved = device_cycle;
+  const auto other = launch(&second_device_cycle);
+  expect("cold second device clock", other < first, true);
+  expect("device clocks isolated", device_cycle, saved);
+  expect("next dispatch clock advances", launch(&device_cycle) > saved, true);
+  expect("standalone private clock starts cold", launch(nullptr), other);
+}
+
+void test_rounding_and_flags() {
+  alignas(8) Image mem{};
+  // Each lane has a 64-byte row: frm, 1.0f, addend and divisor, then results.
   upload(mem, entry,
          {info,
-          0x0000b103,         // ld x2, 0(x1)
-          addi(3, 0, 0xfff),  // li x3, -1
-          0x02314233,         // div x4, x2, x3
-          0x023162b3,         // rem x5, x2, x3
-          0x0040b423,         // sd x4, 8(x1)
-          0x0050b823,         // sd x5, 16(x1)
-          addi(6, 0, 1),
-          0x0261d23b,  // divuw x4, x3, x6
-          0x0040bc23,  // sd x4, 24(x1)
-          ecall});
-  run(create(mem));
-  std::array<uint64_t, 3> result{};
-  std::memcpy(result.data(), &mem[(data + 8) / 4], sizeof(result));
-  expect("signed division overflow", result[0], min_int64);
-  expect("signed remainder overflow", result[1], 0);
-  expect("sign-extended DIVUW", result[2], UINT64_MAX);
+          csr(0xf14, 2, 2, 0),
+          0x00611113,
+          0x002080b3,  // x1 += tid * 64
+          csr(3, 2, 6, 0),
+          sw(6, 1, 16),
+          lw,
+          csr(2, 1, 0, 2),
+          0x0040a183,
+          0x0080a203,
+          0x00c0a283,  // lw x3, x4, x5 from row
+          0x0041f353,
+          sw(6, 1, 20),  // fadd.s x6, x3, x4, dyn
+          0x00418353,
+          sw(6, 1, 24),  // fadd.s x6, x3, x4, rne
+          csr(1, 2, 6, 0),
+          sw(6, 1, 28),
+          0x1851f053,  // fdiv.s x0, x3, x5, dyn
+          csr(1, 5, 6, 0),
+          sw(6, 1, 32),  // read and clear accrued flags
+          csr(3, 2, 6, 0),
+          sw(6, 1, 36),
+          0x1851f053,
+          ecall});  // leave DZ set on lane 0
+  for (unsigned lane = 0; lane < 2; ++lane) {
+    auto *row = &mem[(data + lane * 64) / 4];
+    row[0] = lane ? 0 : 3;           // RNE, RUP
+    row[1] = 0x3f800000;             // 1.0f
+    row[2] = lane ? 0 : 0x33800000;  // 0.0f, half an ulp at 1.0f
+    row[3] = lane ? 0x3f800000 : 0;  // 1.0f, 0.0f
+  }
+  for (int dispatch = 0; dispatch < 2; ++dispatch) {
+    run(create(mem), 2);
+    for (unsigned lane = 0; lane < 2; ++lane) {
+      const auto *row = &mem[(data + lane * 64) / 4];
+      expect("initial fcsr", row[4], 0);
+      expect("lane rounding mode", row[5], lane ? 0x3f800000 : 0x3f800001);
+      expect("explicit RNE", row[6], 0x3f800000);
+      expect("lane NX", row[7], lane ? 0 : 1);
+      expect("accrued NX and DZ", row[8], lane ? 0 : 9);
+      expect("cleared flags preserve frm", row[9], row[0] << 5);
+    }
+  }
+}
+
+void test_division_edges() {
+  for (bool word : {false, true}) {
+    alignas(8) Image mem{};
+    const uint32_t w = word ? 0x8 : 0;  // OP-32 versus OP
+    upload(mem, entry,
+           {info, 0x0000b103, 0x0080b183,  // ld x2, 0(x1); ld x3, 8(x1)
+            0x02314233 | w, 0x0040b823,    // div[w] x4, x2, x3; sd x4, 16(x1)
+            0x02315233 | w, 0x0040bc23,    // divu[w]; sd x4, 24(x1)
+            0x02316233 | w, 0x0240b023,    // rem[w]; sd x4, 32(x1)
+            0x02317233 | w, 0x0240b423,    // remu[w]; sd x4, 40(x1)
+            ecall});
+    auto dispatch = create(mem);
+    const uint64_t max = word ? UINT32_MAX : UINT64_MAX;
+    const uint64_t min = uint64_t{1} << (word ? 31 : 63);
+    const uint64_t sign_extended_min = word ? 0xffffffff80000000ULL : min;
+    // W arithmetic ignores the upper 32 bits of inputs and sign-extends
+    // every output, including unsigned results and remainders by zero.
+    struct Case {
+      uint64_t lhs, rhs;
+      std::array<uint64_t, 4> expected;
+    };
+    const Case cases[] = {
+        {min,
+         word ? uint64_t{1} << 32 : 0,
+         {UINT64_MAX, UINT64_MAX, sign_extended_min, sign_extended_min}},
+        {min, max, {sign_extended_min, 0, 0, sign_extended_min}},
+        {max, 1, {UINT64_MAX, UINT64_MAX, 0, 0}},
+        {max, 2, {0, max / 2, UINT64_MAX, 1}},
+        {max, max, {1, 1, 0, 0}},
+    };
+    const char *names[] = {word ? "DIVW" : "DIV", word ? "DIVUW" : "DIVU",
+                           word ? "REMW" : "REM", word ? "REMUW" : "REMU"};
+    for (const auto &c : cases) {
+      std::memcpy(&mem[data / 4], &c.lhs, sizeof(c.lhs));
+      std::memcpy(&mem[(data + 8) / 4], &c.rhs, sizeof(c.rhs));
+      run(dispatch);
+      std::array<uint64_t, 4> result;
+      std::memcpy(result.data(), &mem[(data + 16) / 4], sizeof(result));
+      for (size_t i = 0; i < result.size(); ++i)
+        expect(names[i], result[i], c.expected[i]);
+    }
+  }
 }
 
 struct Denied {
@@ -241,6 +395,50 @@ struct Denied {
 int allow_except(void *user, uint64_t addr, uint32_t, SimtsimAotAccess access) {
   auto *denied = static_cast<const Denied *>(user);
   return access != denied->mode || addr != denied->address;
+}
+
+void test_fp_comparisons() {
+  for (bool single : {true, false}) {
+    const uint64_t one = single ? 0x3f800000 : 0x3ff0000000000000;
+    const uint64_t qnan = single ? 0x7fc00000 : 0x7ff8000000000000;
+    const uint64_t snan = single ? 0x7f800001 : 0x7ff0000000000001;
+    const uint64_t negzero = single ? 0xffffffff80000000 : 0x8000000000000000;
+    auto fp = [&](unsigned funct7, unsigned funct3) {
+      // x4 = op(x2, x3)
+      return ((funct7 + !single) << 25) | (3u << 20) | (2u << 15) |
+             (funct3 << 12) | (4u << 7) | 0x53;
+    };
+    struct Case {
+      uint32_t op;
+      uint64_t a, b, result, flags;
+    };
+    const Case cases[] = {
+        {fp(0x50, 2), qnan, one, 0, 0},  // feq
+        {fp(0x50, 2), one, snan, 0, 16},
+        {fp(0x50, 2), 0, negzero, 1, 0},
+        {fp(0x50, 1), qnan, one, 0, 16},   // flt
+        {fp(0x50, 0), one, qnan, 0, 16},   // fle
+        {fp(0x14, 0), qnan, one, one, 0},  // fmin
+        {fp(0x14, 1), qnan, one, one, 0},  // fmax
+        {fp(0x14, 1), one, snan, one, 16},
+        {fp(0x14, 0), snan, qnan, qnan, 16},
+        {fp(0x14, 0), 0, negzero, negzero, 0},
+        {fp(0x14, 1), negzero, 0, 0, 0},
+        {fp(0x10, 0), 0, negzero, negzero, 0},  // fsgnj
+    };
+    for (const auto &c : cases) {
+      alignas(8) Image mem{};
+      std::array<uint64_t, 4> values{c.a, c.b};
+      std::memcpy(&mem[data / 4], values.data(), sizeof(values));
+      upload(mem, entry,
+             {info, 0x0000b103, 0x0080b183, c.op, 0x0040b823, csr(1, 2, 4, 0),
+              0x0040bc23, ecall});
+      run(create(mem));
+      std::memcpy(values.data(), &mem[data / 4], sizeof(values));
+      expect("FP comparison or selection", values[2], c.result);
+      expect("FP invalid flag", values[3], c.flags);
+    }
+  }
 }
 
 void test_traps() {
@@ -284,7 +482,12 @@ int main() {
   test_code_lifetime();
   test_work_items();
   test_atomic_barrier_clock();
+  test_atomic_edges();
   test_stack_remap();
+  test_barrier_deadlock();
+  test_device_clock();
+  test_rounding_and_flags();
   test_division_edges();
   test_traps();
+  test_fp_comparisons();
 }

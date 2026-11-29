@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstring>
 #include <limits>
+#include <optional>
 #include <stdexcept>
 
 #include "aot_helper_registry.h"
@@ -32,7 +33,7 @@ struct NativeBlock {
 
 struct ScheduledWarp {
   Warp warp{nullptr};
-  bool warp_barrier = false;
+  std::optional<bool> warp_barrier;
 };
 
 // The highest-priority runnable lane selects the PC. All runnable lanes at
@@ -60,8 +61,11 @@ int select_lanes(Warp &warp) {
 
 struct SimtsimAotDispatch final : IF_MEM {
   SimtsimAotDispatch(uint8_t *backing, uint64_t size,
-                     SimtsimAotValidate validate, void *user)
-      : size(size), validate(validate), user(user) {
+                     SimtsimAotValidate validate, void *user, uint64_t *clock)
+      : size(size),
+        cycle(clock ? *clock : private_cycle),
+        validate(validate),
+        user(user) {
     dmi = backing;
     llvm::InitializeNativeTarget();
     llvm::InitializeNativeTargetAsmPrinter();
@@ -154,19 +158,20 @@ struct SimtsimAotDispatch final : IF_MEM {
     }
     for (;;) {
       bool progressed = false;
-      bool waiting = false;
+      size_t completed = 0;
       for (auto &state : warps) {
         auto &w = state.warp;
         int lane = select_lanes(w);
         if (lane < 0) {
           if (std::ranges::all_of(w.dmask(), [](auto v) {
                 return v != 0;
-              }))
+              })) {
+            ++completed;
             continue;
-          waiting = true;
-          if (state.warp_barrier) {
+          }
+          if (state.warp_barrier.value_or(false)) {
             w.bmask() = w.dmask();
-            state.warp_barrier = false;
+            state.warp_barrier.reset();
             progressed = true;
           }
           continue;
@@ -193,16 +198,23 @@ struct SimtsimAotDispatch final : IF_MEM {
           trap = {w.mcause(), w.mepc(), w.mtval()};
           return 1;
         }
-        if (block.warp_barrier && w.bmask()[lane]) state.warp_barrier = true;
+        if (!state.warp_barrier.has_value() && w.bmask()[lane])
+          state.warp_barrier = block.warp_barrier;
       }
       if (!progressed) {
-        if (!waiting) return 0;
-        for (auto &state : warps) state.warp.bmask() = state.warp.dmask();
+        if (completed == warps.size()) return 0;
+        // A whole warp exited before its peers' work-group barrier.
+        if (completed) return -1;
+        for (auto &state : warps) {
+          state.warp.bmask() = state.warp.dmask();
+          state.warp_barrier.reset();
+        }
       }
     }
   }
 
-  uint64_t size, cycle = 0;
+  uint64_t size, private_cycle = 0;
+  uint64_t &cycle;
   SimtsimAotValidate validate;
   void *user;
   std::unique_ptr<llvm::TargetMachine> target;
@@ -215,11 +227,19 @@ struct SimtsimAotDispatch final : IF_MEM {
 SimtsimAotDispatch *simtsim_aot_create(uint8_t *backing, uint64_t size,
                                        SimtsimAotValidate validate,
                                        void *user) {
+  return simtsim_aot_create_with_clock(backing, size, validate, user, nullptr);
+}
+
+SimtsimAotDispatch *simtsim_aot_create_with_clock(uint8_t *backing,
+                                                  uint64_t size,
+                                                  SimtsimAotValidate validate,
+                                                  void *user,
+                                                  uint64_t *device_cycle) {
   if (!backing || (reinterpret_cast<uintptr_t>(backing) & 7) || !size ||
       size > PTRDIFF_MAX)
     return nullptr;
   try {
-    return new SimtsimAotDispatch(backing, size, validate, user);
+    return new SimtsimAotDispatch(backing, size, validate, user, device_cycle);
   } catch (const std::exception &e) {
     std::fprintf(stderr, "SIMTSim AOT initialization failed: %s\n", e.what());
     return nullptr;

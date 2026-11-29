@@ -145,6 +145,8 @@ class AOTBuilder {
       const std::vector<llvm::Type *> &arg_types);
   void build_csrxx(llvm::Function *func, const RVInstr &instr);
   bool build_loaded_csr(llvm::Function *func, uint32_t word);
+  bool build_loaded_rounded_fp(llvm::Function *func, const RVInstr &inst,
+                               uint32_t word, uint64_t pc);
   llvm::Value *build_checked_address(llvm::Function *func, int lane,
                                      llvm::Value *address, unsigned width,
                                      SimtsimAotAccess access);
@@ -325,6 +327,12 @@ class AOTBuilder {
   const std::string &get_unopt_ir() const;
 
  private:
+  void accrue_invalid(llvm::Value *warp, int lane, llvm::Value *a,
+                      llvm::Value *b, unsigned classes);
+  void build_fminmax(llvm::Function *func, const RVInstr &instr, bool single,
+                     bool maximum);
+  void build_fcmp(llvm::Function *func, const RVInstr &instr, bool single,
+                  llvm::CmpInst::Predicate predicate);
   bool loaded_code_ = false;
   void build_join_check(llvm::Function *func, uint64_t pc);
   void build_target_alignment_check(llvm::Function *func, uint64_t pc);

@@ -1,5 +1,17 @@
 #pragma once
 #include <cstdint>
+#include <span>
+
+#include "../core/riscv_defs.h"
+
+struct LoadedFpHelper {
+  InstrType type;
+  const char *name;
+  unsigned operands;
+  uint64_t (*execute)(uint32_t *fcsr, uint32_t rm, uint64_t a, uint64_t b,
+                      uint64_t c);
+};
+std::span<const LoadedFpHelper> loaded_fp_helpers();
 
 extern "C" {
 /* Single precision */

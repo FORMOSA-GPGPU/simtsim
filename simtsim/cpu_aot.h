@@ -37,6 +37,15 @@ typedef struct {
  * A null validator permits all in-bounds addresses. */
 SimtsimAotDispatch *simtsim_aot_create(uint8_t *backing, uint64_t size,
                                        SimtsimAotValidate validate, void *user);
+/* A sequential device worker can share its own issue clock across dispatches.
+ * Initialize *device_cycle on cold boot. It must outlive the handle, and only
+ * one work-group may use that clock at a time. Passing NULL gives the dispatch
+ * a private clock starting at zero, as with simtsim_aot_create. */
+SimtsimAotDispatch *simtsim_aot_create_with_clock(uint8_t *backing,
+                                                  uint64_t size,
+                                                  SimtsimAotValidate validate,
+                                                  void *user,
+                                                  uint64_t *device_cycle);
 void simtsim_aot_destroy(SimtsimAotDispatch *dispatch);
 
 /* The SM has 16 four-lane warps and accepts 1 to 64 threads per work-group.
@@ -44,7 +53,8 @@ void simtsim_aot_destroy(SimtsimAotDispatch *dispatch);
  * eight-byte elements across all 64 private stacks, even in partial groups.
  * The per-thread stack size must be a power of two of at least eight bytes.
  * Align stack_base to the full 64-stack region size. Returns 0 on ECALL, 1 on
- * a guest trap, and -1 on an invalid argument or host engine error. */
+ * a guest trap, and -1 on an invalid argument, engine error, or work-group
+ * barrier deadlock caused by an already-exited warp. */
 int simtsim_aot_run_workgroup(SimtsimAotDispatch *dispatch, uint64_t entry_pc,
                               uint64_t wginfo, uint32_t threads,
                               uint64_t stack_base,
