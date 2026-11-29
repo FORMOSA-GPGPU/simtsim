@@ -13,7 +13,7 @@ class Warp;
 
 extern "C" uint64_t aot_remap_addr(Warp *w, uint64_t addr);
 extern "C" uint8_t *aot_checked_address(Warp *w, uint32_t lane, uint64_t addr,
-                                       uint32_t width, uint32_t access);
+                                        uint32_t width, uint32_t access);
 extern "C" void aot_gfx_rop(Warp *w, uint32_t pos, uint32_t depth,
                             uint32_t color);
 extern "C" uint32_t aot_gfx_tex(Warp *w, uint8_t tex_id, uint32_t u, uint32_t v,
