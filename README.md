@@ -21,7 +21,7 @@ If you use SIMTSIM in your research, please cite our paper:
 }
 ```
 
-## Full simulator prerequisites
+## Prerequisites
 
 - CMake 3.28+
 - Ninja build system
@@ -31,31 +31,6 @@ If you use SIMTSIM in your research, please cite our paper:
 - PoCL prerequisites
 
 ## Build
-
-### Standalone CPU AOT library
-
-The scalar CPU AOT C API runs work-groups from a caller-owned guest memory
-image. On x86-64 Linux it uses LLVM 20.1 with its native target, the fmt and
-SoftFloat submodules, a C++20 compiler, and a four-lane guest warp.
-
-```bash
-git submodule update --init -- third-party/fmt third-party/softfloat
-cmake -S . -B build-cpu -G Ninja -DSIMTSIM_CPU_AOT_ONLY=ON \
-    -DLLVM_DIR=/path/to/llvm/lib/cmake/llvm -DCMAKE_BUILD_TYPE=Release \
-    -DCMAKE_INSTALL_PREFIX="$PWD/install" -DCMAKE_INSTALL_LIBDIR=lib
-cmake --build build-cpu
-ctest --test-dir build-cpu --output-on-failure
-cmake --install build-cpu
-```
-
-Consumers include `<simtsim/cpu_aot.h>` and link `simtsim::cpu_aot` from
-`find_package(Simtsim CONFIG REQUIRED)`. Point `CMAKE_PREFIX_PATH` at the
-installation when configuring the consumer.
-
-The work-group thread count determines how many four-lane warps to launch.
-Every lane in those warps starts at the entry PC. FORMOSA guest startup reads
-`mhartid` and `WGInfo.num_threads` so that padding lanes exit before running
-the OpenCL kernel body.
 
 ### Native Toolchain
 

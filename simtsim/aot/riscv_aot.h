@@ -17,6 +17,7 @@
 #include "llvm/IR/LLVMContext.h"
 #include "llvm/IR/Module.h"
 #include "llvm/Target/TargetMachine.h"
+#include "real.h"
 #include "riscv_defs.h"
 #include "trace.h"
 
@@ -149,7 +150,7 @@ class AOTBuilder {
                                uint32_t word, uint64_t pc);
   llvm::Value *build_checked_address(llvm::Function *func, int lane,
                                      llvm::Value *address, unsigned width,
-                                     SimtsimAotAccess access);
+                                     SimtsimRealAccess access);
   void build_check_uniform_opt_return(llvm::Function *func);
   /* Set insert point to NTBB, return TBB for future reference */
   llvm::BasicBlock *build_uniform_br_cond_jump(llvm::Function *func,
@@ -335,6 +336,8 @@ class AOTBuilder {
                   llvm::CmpInst::Predicate predicate);
   bool loaded_code_ = false;
   void build_join_check(llvm::Function *func, uint64_t pc);
+  void build_trap(llvm::Function *func, uint64_t cause, uint64_t pc,
+                  llvm::Value *tval);
   void build_target_alignment_check(llvm::Function *func, uint64_t pc);
   llvm::Value *build_branch(llvm::Function *func, const RVInstr &inst);
   void build_amo_w(llvm::Function *func, const RVInstr &instr,

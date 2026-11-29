@@ -10,7 +10,7 @@ find_package(
   LLVM 20.1 REQUIRED CONFIG HINTS "${FORMOSA_LLVM_ROOT}/lib/cmake/llvm"
 )
 llvm_map_components_to_libnames(
-  cpu_aot_llvm_libs
+  real_llvm_libs
   native
   orcjit
   passes
@@ -26,8 +26,8 @@ set_target_properties(fmt PROPERTIES POSITION_INDEPENDENT_CODE ON)
 include(third-party/softfloat.cmake)
 
 add_library(
-  cpu_aot SHARED
-  simtsim/cpu_aot.cc
+  real SHARED
+  simtsim/real.cc
   simtsim/aot/aot_helper_registry.cc
   simtsim/aot/aot_softfloat_helper.cc
   simtsim/aot/riscv_aot.cc
@@ -37,39 +37,41 @@ add_library(
   simtsim/core/trace.cc
 )
 add_library(
-  simtsim::cpu_aot ALIAS cpu_aot
+  simtsim::real ALIAS real
 )
 set_target_properties(
-  cpu_aot PROPERTIES OUTPUT_NAME simtsim_cpu_aot INSTALL_RPATH_USE_LINK_PATH
-                                                 TRUE
+  real PROPERTIES OUTPUT_NAME simtsim_real INSTALL_RPATH_USE_LINK_PATH TRUE
 )
-target_compile_features(cpu_aot PRIVATE cxx_std_20)
+target_compile_features(real PRIVATE cxx_std_20)
 target_include_directories(
-  cpu_aot
+  real
   PUBLIC "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}>"
          "$<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>"
   PRIVATE simtsim simtsim/core simtsim/aot ${LLVM_INCLUDE_DIRS}
 )
 target_link_libraries(
-  cpu_aot
-  PRIVATE fmt::fmt softfloat::softfloat ${cpu_aot_llvm_libs}
+  real
+  PRIVATE fmt::fmt softfloat::softfloat ${real_llvm_libs}
 )
-set(cpu_aot_exports "${CMAKE_CURRENT_LIST_DIR}/CpuAot.map")
+set(real_exports "${CMAKE_CURRENT_LIST_DIR}/Real.map")
 set_property(
-  TARGET cpu_aot
+  TARGET real
   APPEND
-  PROPERTY LINK_DEPENDS "${cpu_aot_exports}"
+  PROPERTY LINK_DEPENDS "${real_exports}"
 )
 target_link_options(
-  cpu_aot PRIVATE "LINKER:-z,defs" "LINKER:--version-script,${cpu_aot_exports}"
+  real PRIVATE "LINKER:-z,defs" "LINKER:--version-script,${real_exports}"
 )
 
 install(
-  TARGETS cpu_aot
+  TARGETS real
   EXPORT SimtsimTargets
   LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
 )
-install(FILES simtsim/cpu_aot.h DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/simtsim)
+install(FILES simtsim/core/types.h
+        DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/simtsim/core
+)
+install(FILES simtsim/real.h DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/simtsim)
 install(
   EXPORT SimtsimTargets
   FILE SimtsimConfig.cmake
@@ -78,8 +80,5 @@ install(
 )
 
 if(BUILD_TESTING)
-  add_executable(cpu_aot_test test/unit/cpu_aot_test.cc)
-  target_compile_features(cpu_aot_test PRIVATE cxx_std_20)
-  target_link_libraries(cpu_aot_test PRIVATE simtsim::cpu_aot)
-  add_test(NAME cpu_aot COMMAND cpu_aot_test)
+  add_subdirectory(test/unit)
 endif()

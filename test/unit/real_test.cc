@@ -1,4 +1,4 @@
-#include <simtsim/cpu_aot.h>
+#include <simtsim/real.h>
 
 #include <algorithm>
 #include <array>
@@ -6,7 +6,6 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <memory>
 #include <vector>
 
 namespace {
@@ -18,9 +17,6 @@ constexpr uint32_t barrier = 0x102b;  // fsa.bar 0, 0
 
 // Word-aligned backing shared directly by the caller and the execution engine.
 using Image = std::array<uint32_t, 3 * 1024>;
-using Dispatch =
-    std::unique_ptr<SimtsimAotDispatch, decltype(&simtsim_aot_destroy)>;
-
 void expect(const char *what, uint64_t got, uint64_t wanted) {
   if (got == wanted) return;
   std::fprintf(stderr, "%s: got 0x%llx, expected 0x%llx\n", what,
@@ -29,27 +25,30 @@ void expect(const char *what, uint64_t got, uint64_t wanted) {
   std::exit(EXIT_FAILURE);
 }
 
-Dispatch create(Image &image, SimtsimAotValidate validate = nullptr,
-                void *user = nullptr) {
-  Dispatch dispatch(
-      simtsim_aot_create(reinterpret_cast<uint8_t *>(image.data()),
-                         sizeof(image), validate, user),
-      simtsim_aot_destroy);
-  expect("create", dispatch != nullptr, true);
-  return dispatch;
-}
+constexpr unsigned slot = 0x40;
+struct Kernel {
+  explicit Kernel(Image &image, unsigned threads = 1, uint64_t args = data)
+      : memory{reinterpret_cast<uint8_t *>(image.data()), sizeof(image),
+               nullptr, nullptr},
+        grid{.dim = 1,
+             .local_size = {threads, 1, 1},
+             .num_groups = {1, 1, 1},
+             .num_threads = threads,
+             .kargs = args} {}
 
-void run(const Dispatch &d, unsigned threads = 1) {
-  SimtsimAotTrap trap{};
-  const int status =
-      simtsim_aot_run_workgroup(d.get(), entry, data, threads, 0, 0, &trap);
-  if (status != 0) {
-    std::fprintf(stderr, "trap cause %llu at 0x%llx, value 0x%llx\n",
-                 static_cast<unsigned long long>(trap.mcause),
-                 static_cast<unsigned long long>(trap.mepc),
-                 static_cast<unsigned long long>(trap.mtval));
+  int launch(uint64_t pc = entry, bool remap = false,
+             uint64_t *clock = nullptr) {
+    return simtsim_real_launch_kernel(&memory, pc, slot, &grid, remap, clock,
+                                      &trap, &stats);
   }
-  expect("work-group status", status, 0);
+  SimtsimRealMemory memory;
+  WGInfo grid;
+  SimtsimRealTrap trap{};
+  SimtsimRealStats stats{};
+};
+
+void run(Image &image, unsigned threads = 1) {
+  expect("kernel status", Kernel(image, threads).launch(), 0);
 }
 
 void upload(Image &image, uint32_t pc, const std::vector<uint32_t> &words) {
@@ -67,34 +66,55 @@ constexpr uint32_t sw(unsigned src, unsigned base, unsigned offset = 0) {
          ((offset & 31) << 7) | 0x23;
 }
 constexpr uint32_t info = csr(0x340, 2, 1, 0);  // csrr x1, mscratch
+constexpr uint32_t kargs = 0x0400b083;          // ld x1, WGInfo.kargs(x1)
 constexpr uint32_t lw = 0x0000a103;             // lw x2, 0(x1)
 constexpr uint32_t amoadd = 0x0020a1af;         // amoadd.w x3, x2, (x1)
 
 void test_code_lifetime() {
   alignas(8) Image mem{};
-  upload(mem, entry, {info, lw, 0x00010067});  // jalr zero, 0(x2)
+  upload(mem, entry, {info, kargs, lw, 0x00010067});  // jalr zero, 0(x2)
   constexpr uint32_t target = 0x300;
   mem[data / 4] = target;
   upload(mem, target, {addi(2, 0, 37), sw(2, 1, 4), ecall});
-  auto dispatch = create(mem);
-  run(dispatch);
+  Kernel kernel(mem);
+  auto launch = [&](unsigned groups) {
+    kernel.grid.num_groups[0] = groups;
+    expect("kernel status", kernel.launch(), 0);
+    return kernel.stats;
+  };
+  const auto first = launch(1);
   expect("indirect target result", mem[data / 4 + 1], 37);
-  const auto first = simtsim_aot_stats(dispatch.get());
   expect("translated indirect target", first.translated_blocks >= 2, true);
-  expect("native execution", first.native_block_calls >= 2, true);
-  mem[data / 4 + 1] = 0;
-  run(dispatch);
-  const auto second = simtsim_aot_stats(dispatch.get());
-  expect("cached work-group result", mem[data / 4 + 1], 37);
+  const auto second = launch(2);
   expect("cache reused across work-groups", second.translated_blocks,
          first.translated_blocks);
-  expect("cached native code called",
-         second.native_block_calls > first.native_block_calls, true);
-  dispatch.reset();
+  expect("native execution in both groups", second.native_block_calls,
+         2 * first.native_block_calls);
   mem[target / 4] = addi(2, 0, 95);
-  dispatch = create(mem);
-  run(dispatch);
+  launch(1);
   expect("reloaded indirect target result", mem[data / 4 + 1], 95);
+}
+
+void test_grid_trap_order() {
+  alignas(8) Image mem{};
+  upload(mem, entry,
+         {info,
+          0x0400b103,              // ld x2, WGInfo.kargs(x1)
+          0x0040a183, 0x00c0a203,  // lw x3, wg_id.x; lw x4, wg_id.z
+          0x00119193, 0x004181b3,  // x3 = 2*x + z
+          0x00012283, addi(6, 5, 1), sw(6, 2),  // increment group count
+          0x00229293, 0x002282b3, sw(3, 5, 4),  // append id to the arrival log
+          0x00219193, addi(3, 3, 1), 0x0001a383, ecall});  // lw from 4*id + 1
+  Kernel kernel(mem);
+  kernel.grid.dim = 3;
+  kernel.grid.num_groups[0] = kernel.grid.num_groups[2] = 2;
+  expect("kernel trap", kernel.launch(), 1);
+  expect("first group fault", kernel.trap.mtval, 1);
+  expect("all groups ran despite faults", mem[data / 4], 4);
+  for (unsigned i = 0; i < 4; ++i)
+    expect("z advances first", mem[data / 4 + 1 + i], i);
+  kernel.memory.size = slot + sizeof(WGInfo) - 1;
+  expect("WGInfo slot exceeds backing", kernel.launch(), -1);
 }
 
 void test_work_items() {
@@ -106,11 +126,16 @@ void test_work_items() {
                                          0xbf1, 0xbf2, 0xbf4, 0xbf5, 0xbf6,
                                          0xbf8, 0xbf9, 0xbfa};
   std::vector<uint32_t> words{
-      info,         csr(0xf14, 2, 5, 0),     csr(0xfd0, 2, 6, 0),
+      info,
+      0x0340a403,
+      kargs,
+      csr(0xf14, 2, 5, 0),
+      csr(0xfd0, 2, 6, 0),
       0x00629393,  // slli x7, x5, 6       (thread's result row)
-      0x007083b3,   addi(7, 7, rows - data), csr(0xfc2, 2, 9, 0),
+      0x007083b3,
+      addi(7, 7, rows - data),
+      csr(0xfc2, 2, 9, 0),
       sw(9, 7, 56),  // record entry mask for every hart
-      0x0340a403,    // lw x8, 52(x1) (WGInfo.num_threads)
       0x0082e463,    // bltu x5, x8, .+8
       ecall,         // padding lanes exit in guest code
   };
@@ -130,10 +155,9 @@ void test_work_items() {
   words.push_back(sw(9, 7, 4 * ids.size()));
   words.push_back(ecall);
   upload(mem, entry, words);
-  mem[(data + 52) / 4] = threads;
   for (unsigned tid = threads; tid < 8; ++tid)
     mem[(rows + tid * stride) / 4] = 0xfeed;
-  run(create(mem), threads);
+  run(mem, threads);
   for (unsigned tid = 0; tid < 8; ++tid) {
     const auto row = (rows + tid * stride) / 4;
     expect("all physical lanes start at entry", mem[row + 56 / 4], 0xf);
@@ -153,7 +177,7 @@ void test_work_items() {
 void test_atomic_barrier_clock() {
   alignas(8) Image mem{};
   upload(mem, entry,
-         {info, csr(0xc00, 2, 5, 0), addi(2, 0, 1), amoadd, barrier,
+         {info, kargs, csr(0xc00, 2, 5, 0), addi(2, 0, 1), amoadd, barrier,
           0x0330000f,  // fence rw, rw
           lw, csr(0xf14, 2, 7, 0),
           0x00339393,  // slli x7, x7, 3
@@ -161,7 +185,7 @@ void test_atomic_barrier_clock() {
           sw(2, 7, 4), csr(0xc00, 2, 6, 0),
           0x0062b333,  // sltu x6, x5, x6
           sw(6, 7, 8), csr(0xb02, 2, 6, 0), sw(6, 7, 128), ecall});
-  run(create(mem), 8);
+  run(mem, 8);
   expect("atomic increments", mem[data / 4], 8);
   const auto retired = mem[(data + 128) / 4];
   expect("warp retired instructions", retired > 0, true);
@@ -195,7 +219,7 @@ void test_atomic_edges() {
       upload(
           mem, entry,
           {csr(0xf14, 2, 4, 0), 0x00020463, ecall,  // only hart 0 runs the AMO
-           info,
+           info, kargs,
            0x0080b103,        // ld x2, 8(x1) (operand)
            0x0100b183,        // ld x3, 16(x1) (expected for CAS)
            amo | 0x06000000,  // amo.aqrl x3, x2, (x1)
@@ -204,7 +228,7 @@ void test_atomic_edges() {
       std::array<uint64_t, 4> row{neighbor | initial, upper_operand | operand,
                                   compare, 0};
       std::memcpy(&mem[data / 4], row.data(), sizeof(row));
-      run(create(mem));
+      run(mem);
       std::memcpy(row.data(), &mem[data / 4], sizeof(row));
       char label[48];
       std::snprintf(label, sizeof(label), "%s.%c stored value", name,
@@ -235,17 +259,16 @@ void test_stack_remap() {
   alignas(8) Image mem{};
   upload(mem, single_entry, {csr(0xf14, 2, 4, 0), 0x00020463, ecall});
   upload(mem, entry,
-         {info, csr(0xf14, 2, 2, 0),
+         {info, kargs, csr(0xf14, 2, 2, 0),
           0x00611193,  // slli x3, x2, 6 (64-byte private stack per lane)
           0x003080b3,  // add x1, x1, x3
           addi(2, 2, 1), sw(2, 1, 8), ecall});
-  auto dispatch = create(mem);
-  SimtsimAotTrap trap{};
   auto launch = [&](uint32_t pointer, uint32_t threads, uint32_t stack_bytes) {
+    Kernel kernel(mem, threads, pointer);
+    kernel.grid.stack_base = stack;
+    kernel.grid.stack_size = per_thread;
     expect("stack write",
-           simtsim_aot_run_workgroup(
-               dispatch.get(), threads == 1 ? single_entry : entry, pointer,
-               threads, stack, stack_bytes, &trap),
+           kernel.launch(threads == 1 ? single_entry : entry, stack_bytes != 0),
            0);
   };
   launch(stack, slots, per_thread);
@@ -273,16 +296,11 @@ void test_barrier_deadlock() {
   alignas(8) Image mem{};
   // csrr x5,xwid; beqz x5,exit; fsa.bar 0,0; exit: ecall
   upload(mem, entry, {csr(0xfc0, 2, 5, 0), 0x00028463, barrier, ecall});
-  auto dispatch = create(mem);
-  SimtsimAotTrap trap{};
-  for (unsigned threads : {6, 8, 12}) {
-    expect("exited warp at work-group barrier",
-           simtsim_aot_run_workgroup(dispatch.get(), entry, data, threads, 0, 0,
-                                     &trap),
+  for (unsigned threads : {6, 8, 12})
+    expect("exited warp at work-group barrier", Kernel(mem, threads).launch(),
            -1);
-  }
   // A single partial warp exits without any peers waiting for it.
-  run(dispatch, 3);
+  run(mem, 3);
 }
 
 void test_device_clock() {
@@ -290,18 +308,15 @@ void test_device_clock() {
   uint64_t device_cycle = 1000;
   uint64_t second_device_cycle = 0;
   auto launch = [&](uint64_t *clock) {
-    Dispatch dispatch(
-        simtsim_aot_create_with_clock(reinterpret_cast<uint8_t *>(mem.data()),
-                                      sizeof(mem), nullptr, nullptr, clock),
-        simtsim_aot_destroy);
-    run(dispatch);
+    Kernel kernel(mem);
+    expect("clock dispatch", kernel.launch(entry, false, clock), 0);
     expect("new dispatch compiled its own native block",
-           simtsim_aot_stats(dispatch.get()).translated_blocks, 1);
+           kernel.stats.translated_blocks, 1);
     uint64_t observed;
     std::memcpy(&observed, &mem[data / 4], sizeof(observed));
     return observed;
   };
-  upload(mem, entry, {info, csr(0xc00, 2, 5, 0), 0x0050b023, ecall});
+  upload(mem, entry, {info, kargs, csr(0xc00, 2, 5, 0), 0x0050b023, ecall});
   const auto first = launch(&device_cycle);
   expect("initial cycle comes from device", first > 1000, true);
   const auto saved = device_cycle;
@@ -317,6 +332,7 @@ void test_rounding_and_flags() {
   // Each lane has a 64-byte row: frm, 1.0f, addend and divisor, then results.
   upload(mem, entry,
          {info,
+          kargs,
           csr(0xf14, 2, 2, 0),
           0x00611113,
           0x002080b3,  // x1 += tid * 64
@@ -348,7 +364,7 @@ void test_rounding_and_flags() {
     row[3] = lane ? 0x3f800000 : 0;  // 1.0f, 0.0f
   }
   for (int dispatch = 0; dispatch < 2; ++dispatch) {
-    run(create(mem), 4);
+    run(mem, 4);
     for (unsigned lane = 0; lane < 4; ++lane) {
       const auto *row = &mem[(data + lane * 64) / 4];
       expect("initial fcsr", row[4], 0);
@@ -366,13 +382,12 @@ void test_division_edges() {
     alignas(8) Image mem{};
     const uint32_t w = word ? 0x8 : 0;  // OP-32 versus OP
     upload(mem, entry,
-           {info, 0x0000b103, 0x0080b183,  // ld x2, 0(x1); ld x3, 8(x1)
-            0x02314233 | w, 0x0040b823,    // div[w] x4, x2, x3; sd x4, 16(x1)
-            0x02315233 | w, 0x0040bc23,    // divu[w]; sd x4, 24(x1)
-            0x02316233 | w, 0x0240b023,    // rem[w]; sd x4, 32(x1)
-            0x02317233 | w, 0x0240b423,    // remu[w]; sd x4, 40(x1)
+           {info, kargs, 0x0000b103, 0x0080b183,  // ld x2, 0(x1); ld x3, 8(x1)
+            0x02314233 | w, 0x0040b823,  // div[w] x4, x2, x3; sd x4, 16(x1)
+            0x02315233 | w, 0x0040bc23,  // divu[w]; sd x4, 24(x1)
+            0x02316233 | w, 0x0240b023,  // rem[w]; sd x4, 32(x1)
+            0x02317233 | w, 0x0240b423,  // remu[w]; sd x4, 40(x1)
             ecall});
-    auto dispatch = create(mem);
     const uint64_t max = word ? UINT32_MAX : UINT64_MAX;
     const uint64_t min = uint64_t{1} << (word ? 31 : 63);
     const uint64_t sign_extended_min = word ? 0xffffffff80000000ULL : min;
@@ -396,7 +411,7 @@ void test_division_edges() {
     for (const auto &c : cases) {
       std::memcpy(&mem[data / 4], &c.lhs, sizeof(c.lhs));
       std::memcpy(&mem[(data + 8) / 4], &c.rhs, sizeof(c.rhs));
-      run(dispatch);
+      run(mem);
       std::array<uint64_t, 4> result;
       std::memcpy(result.data(), &mem[(data + 16) / 4], sizeof(result));
       for (size_t i = 0; i < result.size(); ++i)
@@ -406,10 +421,11 @@ void test_division_edges() {
 }
 
 struct Denied {
-  SimtsimAotAccess mode;
+  SimtsimRealAccess mode;
   uint64_t address;
 };
-int allow_except(void *user, uint64_t addr, uint32_t, SimtsimAotAccess access) {
+int allow_except(void *user, uint64_t addr, uint32_t,
+                 SimtsimRealAccess access) {
   auto *denied = static_cast<const Denied *>(user);
   return access != denied->mode || addr != denied->address;
 }
@@ -448,9 +464,9 @@ void test_fp_comparisons() {
       std::array<uint64_t, 4> values{c.a, c.b};
       std::memcpy(&mem[data / 4], values.data(), sizeof(values));
       upload(mem, entry,
-             {info, 0x0000b103, 0x0080b183, c.op, 0x0040b823, csr(1, 2, 4, 0),
-              0x0040bc23, ecall});
-      run(create(mem));
+             {info, kargs, 0x0000b103, 0x0080b183, c.op, 0x0040b823,
+              csr(1, 2, 4, 0), 0x0040bc23, ecall});
+      run(mem);
       std::memcpy(values.data(), &mem[data / 4], sizeof(values));
       expect("FP comparison or selection", values[2], c.result);
       expect("FP invalid flag", values[3], c.flags);
@@ -464,29 +480,29 @@ void test_traps() {
     Denied denied;
     uint64_t cause, epc, tval;
   };
-  constexpr Denied none{SIMTSIM_AOT_FETCH, UINT64_MAX};
+  constexpr Denied none{SIMTSIM_REAL_FETCH, UINT64_MAX};
   const Case cases[] = {
-      {entry, 0xffffffff, data, none, 2, entry + 4, 0xffffffff},
+      {entry, 0xffffffff, data, none, 2, entry + 8, 0xffffffff},
       {entry + 2, ecall, data, none, 0, entry + 2, entry + 2},
       // jalr x0, 2(x1) faults at the jump instruction, not its target.
-      {entry, 0x00208067, data, none, 0, entry + 4, data + 2},
-      {entry, ecall, data, {SIMTSIM_AOT_FETCH, entry}, 1, entry, entry},
-      {entry, lw, data + 1, none, 4, entry + 4, data + 1},
-      {entry, sw(2, 1), data + 1, none, 6, entry + 4, data + 1},
-      {entry, lw, data, {SIMTSIM_AOT_LOAD, data}, 5, entry + 4, data},
-      {entry, sw(2, 1), data, {SIMTSIM_AOT_STORE, data}, 7, entry + 4, data},
-      {entry, amoadd, data, {SIMTSIM_AOT_ATOMIC, data}, 7, entry + 4, data},
-      {entry, lw, sizeof(Image), none, 5, entry + 4, sizeof(Image)},
+      {entry, 0x00208067, data, none, 0, entry + 8, data + 2},
+      {entry, ecall, data, {SIMTSIM_REAL_FETCH, entry}, 1, entry, entry},
+      {entry, lw, data + 1, none, 4, entry + 8, data + 1},
+      {entry, sw(2, 1), data + 1, none, 6, entry + 8, data + 1},
+      {entry, lw, data, {SIMTSIM_REAL_LOAD, data}, 5, entry + 8, data},
+      {entry, sw(2, 1), data, {SIMTSIM_REAL_STORE, data}, 7, entry + 8, data},
+      {entry, amoadd, data, {SIMTSIM_REAL_ATOMIC, data}, 7, entry + 8, data},
+      {entry, lw, sizeof(Image), none, 5, entry + 8, sizeof(Image)},
   };
   for (auto test : cases) {
     alignas(8) Image mem{};
-    upload(mem, entry, {info, test.op, sw(0, 1, 8), ecall});
+    upload(mem, entry, {info, kargs, test.op, sw(0, 1, 8), ecall});
     mem[data / 4 + 2] = 0xfeed;
-    auto dispatch = create(mem, allow_except, &test.denied);
-    SimtsimAotTrap trap{};
-    const int status = simtsim_aot_run_workgroup(dispatch.get(), test.pc,
-                                                 test.address, 1, 0, 0, &trap);
-    expect("guest trap status", status, 1);
+    Kernel kernel(mem, 1, test.address);
+    kernel.memory.validate = allow_except;
+    kernel.memory.user = &test.denied;
+    expect("guest trap status", kernel.launch(test.pc), 1);
+    const auto &trap = kernel.trap;
     expect("mcause", trap.mcause, test.cause);
     expect("mepc", trap.mepc, test.epc);
     expect("mtval", trap.mtval, test.tval);
@@ -496,20 +512,19 @@ void test_traps() {
   // A padding hart can fault if guest startup lets it reach a misaligned store.
   alignas(8) Image mem{};
   upload(mem, entry,
-         {info, csr(0xf14, 2, 2, 0), 0x00010463, sw(0, 1, 1), ecall});
-  auto dispatch = create(mem);
-  SimtsimAotTrap trap{};
-  expect("padding hart store fault",
-         simtsim_aot_run_workgroup(dispatch.get(), entry, data, 1, 0, 0, &trap),
-         1);
+         {info, kargs, csr(0xf14, 2, 2, 0), 0x00010463, sw(0, 1, 1), ecall});
+  Kernel kernel(mem);
+  expect("padding hart store fault", kernel.launch(), 1);
+  const auto &trap = kernel.trap;
   expect("padding hart mcause", trap.mcause, 6);
-  expect("padding hart mepc", trap.mepc, entry + 12);
+  expect("padding hart mepc", trap.mepc, entry + 16);
   expect("padding hart mtval", trap.mtval, data + 1);
 }
 }  // namespace
 
 int main() {
   test_code_lifetime();
+  test_grid_trap_order();
   test_work_items();
   test_atomic_barrier_clock();
   test_atomic_edges();

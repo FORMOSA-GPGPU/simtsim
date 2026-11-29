@@ -76,26 +76,6 @@ extern "C" uint64_t aot_remap_addr(Warp *w, uint64_t addr) {
   return addr;
 }
 
-extern "C" uint8_t *aot_checked_address(Warp *w, uint32_t lane, uint64_t addr,
-                                        uint32_t width, uint32_t access) {
-  uint64_t physical = addr;
-  w->remap_stack_addr(&physical);
-  const bool misaligned = (addr & (width - 1)) != 0;
-  const auto kind = static_cast<SimtsimAotAccess>(access);
-  if (!misaligned && w->dmem_if()->valid_access(physical, width, kind)) {
-    return w->dmi() + physical;
-  }
-  if (kind == SIMTSIM_AOT_LOAD) {
-    w->mcause() = misaligned ? LOAD_ADDRESS_MISALIGNED : LOAD_ACCESS_FAULT;
-  } else {
-    w->mcause() =
-        misaligned ? STORE_AMO_ADDRESS_MISALIGNED : STORE_AMO_ACCESS_FAULT;
-  }
-  w->mepc() = w->pc(lane);
-  w->mtval() = addr;
-  return nullptr;
-}
-
 extern "C" void aot_gfx_rop(Warp *w, uint32_t pos, uint32_t depth,
                             uint32_t color) {
   w->rop_if()->rop_submit(pos, depth, color);
@@ -1299,7 +1279,7 @@ void AOTBuilder::build_remuw(llvm::Function *func, const RVInstr &instr) {
 llvm::Value *AOTBuilder::build_checked_address(llvm::Function *func, int lane,
                                                llvm::Value *address,
                                                unsigned width,
-                                               SimtsimAotAccess access) {
+                                               SimtsimRealAccess access) {
   auto *helper = get_or_create_helper("aot_checked_address", ptrt,
                                       {ptrt, i32, i64, i32, i32});
   auto *ptr = builder_->CreateCall(
@@ -1340,7 +1320,8 @@ void AOTBuilder::build_load(llvm::Function *func, const RVInstr &instr,
     llvm::Value *res;
     if (loaded_code_) {
       const unsigned width = 1u << ((instr.inst() >> 12) & 3);
-      auto *ptr = build_checked_address(func, i, addr, width, SIMTSIM_AOT_LOAD);
+      auto *ptr =
+          build_checked_address(func, i, addr, width, SIMTSIM_REAL_LOAD);
       res = builder_->CreateLoad(builder_->getIntNTy(width * 8), ptr);
       const bool sign_extend = ((instr.inst() >> 14) & 1) == 0;
       res = builder_->CreateIntCast(res, i64, sign_extend);
@@ -1409,7 +1390,7 @@ void AOTBuilder::build_store(llvm::Function *func, const RVInstr &instr,
     if (loaded_code_) {
       const unsigned width = val->getType()->getIntegerBitWidth() / 8;
       auto *ptr =
-          build_checked_address(func, i, addr, width, SIMTSIM_AOT_STORE);
+          build_checked_address(func, i, addr, width, SIMTSIM_REAL_STORE);
       builder_->CreateStore(val, ptr);
     } else {
       addr = build_remap_addr(warp, addr);
@@ -3365,11 +3346,7 @@ bool AOTBuilder::build_loaded_rounded_fp(llvm::Function *func,
     auto *resume = builder_->GetInsertBlock();
     invalid = llvm::BasicBlock::Create(*context_, "invalid.frm", func);
     builder_->SetInsertPoint(invalid);
-    build_mcause_write(warp, builder_->getInt64(ILLEGAL_INSTRUCTION));
-    build_mepc_write(warp, builder_->getInt64(pc));
-    build_mtval_write(warp, builder_->getInt64(word));
-    builder_->CreateRet(
-        build_ret_exec_result(func, ExecResult::State::EXCEPTIONED, i64_0));
+    build_trap(func, ILLEGAL_INSTRUCTION, pc, builder_->getInt64(word));
     builder_->SetInsertPoint(resume);
   }
   build_for_active_threads_loop_unroll(func, [&](int lane) {
@@ -3413,7 +3390,7 @@ bool AOTBuilder::build_loaded_special(llvm::Function *func, const RVInstr &inst,
     build_for_active_threads_loop_unroll(func, [&](int lane) {
       auto *addr = build_checked_address(func, lane,
                                          build_gpr_read(warp, lane, inst.rs1()),
-                                         width, SIMTSIM_AOT_ATOMIC);
+                                         width, SIMTSIM_REAL_ATOMIC);
       auto *compare = builder_->CreateTruncOrBitCast(
           build_gpr_read(warp, lane, inst.rd()), type);
       auto *desired = builder_->CreateTruncOrBitCast(
@@ -3440,11 +3417,7 @@ bool AOTBuilder::build_loaded_special(llvm::Function *func, const RVInstr &inst,
         return false;
     }
   }
-  build_mcause_write(warp, builder_->getInt64(ILLEGAL_INSTRUCTION));
-  build_mepc_write(warp, builder_->getInt64(pc));
-  build_mtval_write(warp, builder_->getInt64(word));
-  builder_->CreateRet(
-      build_ret_exec_result(func, ExecResult::State::EXCEPTIONED, i64_0));
+  build_trap(func, ILLEGAL_INSTRUCTION, pc, builder_->getInt64(word));
   return true;
 }
 
@@ -3787,7 +3760,7 @@ void AOTBuilder::build_amo_w(llvm::Function *func, const RVInstr &instr,
 
     llvm::Value *addr =
         loaded_code_
-            ? build_checked_address(func, i, rs1, 4, SIMTSIM_AOT_ATOMIC)
+            ? build_checked_address(func, i, rs1, 4, SIMTSIM_REAL_ATOMIC)
             : builder_->CreateGEP(i8, build_dmi_read(warp), rs1);
     llvm::Value *rs2_32 = builder_->CreateTrunc(rs2, i32);
     llvm::Value *res_32 =
@@ -3810,7 +3783,7 @@ void AOTBuilder::build_amo_d(llvm::Function *func, const RVInstr &instr,
 
     llvm::Value *addr =
         loaded_code_
-            ? build_checked_address(func, i, rs1, 8, SIMTSIM_AOT_ATOMIC)
+            ? build_checked_address(func, i, rs1, 8, SIMTSIM_REAL_ATOMIC)
             : builder_->CreateGEP(i8, build_dmi_read(warp), rs1);
     llvm::Value *res =
         builder_->CreateAtomicRMW(op, addr, rs2, llvm::Align(8),
@@ -4572,7 +4545,7 @@ void AOTBuilder::compile_block(const ExecSection &sec, uint64_t offset) {
   func_cache_[sec.addr + offset] = func;
 
   while (offset < sec.size) {
-    uint32_t pc = sec.addr + offset;
+    uint64_t pc = sec.addr + offset;
     uint32_t word = *reinterpret_cast<const uint32_t *>(&sec.data[offset]);
     decode(&inst, word);
     switch (is_terminate(inst.type())) {
@@ -4606,22 +4579,27 @@ void AOTBuilder::compile_block(const ExecSection &sec, uint64_t offset) {
 }
 
 void AOTBuilder::translate(const std::vector<ExecSection> &sections) {
-  for (const auto &sec : sections) {
-    block_queue_.push(sec.addr);
-    while (!block_queue_.empty()) {
-      uint64_t pc = block_queue_.front();
-      block_queue_.pop();
-      if (func_cache_.count(pc)) {
-        continue;
-      }
-      compile_block(sec, pc);
-    }
+  for (const auto &sec : sections) block_queue_.push(sec.addr);
+  while (!block_queue_.empty()) {
+    const auto pc = block_queue_.front();
+    block_queue_.pop();
+    if (func_cache_.count(pc)) continue;
+    const auto sec = std::ranges::find_if(sections, [pc](const ExecSection &s) {
+      return pc >= s.addr && s.size >= 4 && pc - s.addr <= s.size - 4;
+    });
+    if (sec == sections.end()) continue;
+    compile_block(*sec, pc - sec->addr);
   }
 
   for (const auto &[pc, BB, warp] : unlinked_BB_) {
     auto func_it = func_cache_.find(pc);
-    assert(func_it != func_cache_.end());
-    build_block_call(BB, func_it->second, warp);
+    if (func_it != func_cache_.end()) {
+      build_block_call(BB, func_it->second, warp);
+    } else {
+      builder_->SetInsertPoint(BB);
+      builder_->CreateRet(build_ret_exec_result(
+          BB->getParent(), ExecResult::State::DIVERGED, i64_0));
+    }
   }
 
   verify_module();
@@ -4640,26 +4618,30 @@ void AOTBuilder::build_join_check(llvm::Function *func, uint64_t pc) {
   builder_->SetInsertPoint(next);
 }
 
+void AOTBuilder::build_trap(llvm::Function *func, uint64_t cause, uint64_t pc,
+                            llvm::Value *tval) {
+  auto *warp = get_warp_ptr(func);
+  build_mcause_write(warp, builder_->getInt64(cause));
+  build_mepc_write(warp, builder_->getInt64(pc));
+  build_mtval_write(warp, tval);
+  builder_->CreateRet(
+      build_ret_exec_result(func, ExecResult::State::EXCEPTIONED, i64_0));
+}
+
 void AOTBuilder::build_target_alignment_check(llvm::Function *func,
                                               uint64_t pc) {
   auto *warp = get_warp_ptr(func);
-  for (int lane = 0; lane < NUM_THREADS; ++lane) {
-    auto *active = builder_->CreateICmpNE(build_amask_read(warp, lane), i32_0);
+  build_for_active_threads_loop_unroll(func, [&](int lane) {
     auto *target = build_pc_read(warp, lane);
     auto *misaligned =
         builder_->CreateICmpNE(builder_->CreateAnd(target, 3), i64_0);
     auto *trap = llvm::BasicBlock::Create(*context_, "bad.target", func);
     auto *next = llvm::BasicBlock::Create(*context_, "target.ok", func);
-    builder_->CreateCondBr(builder_->CreateAnd(active, misaligned), trap, next);
+    builder_->CreateCondBr(misaligned, trap, next);
     builder_->SetInsertPoint(trap);
-    build_mcause_write(warp,
-                       builder_->getInt64(INSTRUCTION_ADDRESS_MISALIGNED));
-    build_mepc_write(warp, builder_->getInt64(pc));
-    build_mtval_write(warp, target);
-    builder_->CreateRet(
-        build_ret_exec_result(func, ExecResult::State::EXCEPTIONED, i64_0));
+    build_trap(func, INSTRUCTION_ADDRESS_MISALIGNED, pc, target);
     builder_->SetInsertPoint(next);
-  }
+  });
 }
 
 llvm::Expected<AOTFunc> AOTBuilder::compile_loaded_block(

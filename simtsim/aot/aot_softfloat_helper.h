@@ -2,7 +2,7 @@
 #include <cstdint>
 #include <span>
 
-#include "../core/riscv_defs.h"
+#include "core/riscv_defs.h"
 
 struct LoadedFpHelper {
   InstrType type;

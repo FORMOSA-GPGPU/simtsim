@@ -1,4 +1,0 @@
-{
-  global: simtsim_aot_*;
-  local: *;
-};

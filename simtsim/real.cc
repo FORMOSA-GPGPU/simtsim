@@ -1,19 +1,21 @@
-#include "cpu_aot.h"
+#include "real.h"
 
 #include <algorithm>
 #include <bit>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
-#include <limits>
 #include <optional>
 #include <stdexcept>
 
 #include "aot_helper_registry.h"
+#include "aot_softfloat_helper.h"
+#include "llvm/ExecutionEngine/Orc/AbsoluteSymbols.h"
 #include "llvm/Support/TargetSelect.h"
 #include "llvm/TargetParser/Host.h"
 #include "riscv_aot.h"
 #include "simt.h"
+#include "wginfo.h"
 
 namespace {
 
@@ -31,8 +33,11 @@ struct NativeBlock {
   bool warp_barrier;
 };
 
-struct ScheduledWarp {
-  Warp warp{nullptr};
+struct Dispatch;
+
+struct ScheduledWarp : Warp {
+  ScheduledWarp() : Warp(nullptr) {}
+  const Dispatch *dispatch = nullptr;
   std::optional<bool> warp_barrier;
 };
 
@@ -57,16 +62,9 @@ int select_lanes(Warp &warp) {
   return first;
 }
 
-}  // namespace
-
-struct SimtsimAotDispatch final : IF_MEM {
-  SimtsimAotDispatch(uint8_t *backing, uint64_t size,
-                     SimtsimAotValidate validate, void *user, uint64_t *clock)
-      : size(size),
-        cycle(clock ? *clock : private_cycle),
-        validate(validate),
-        user(user) {
-    dmi = backing;
+struct Dispatch : SimtsimRealMemory {
+  Dispatch(const SimtsimRealMemory &memory, uint64_t &clock)
+      : SimtsimRealMemory(memory), cycle(clock) {
     llvm::InitializeNativeTarget();
     llvm::InitializeNativeTargetAsmPrinter();
     llvm::InitializeNativeTargetAsmParser();
@@ -78,40 +76,52 @@ struct SimtsimAotDispatch final : IF_MEM {
                       .setJITTargetMachineBuilder(std::move(machine))
                       .create());
     register_aot_helpers(*jit);
+    llvm::orc::SymbolMap symbols;
+    symbols[jit->mangleAndIntern("aot_checked_address")] =
+        llvm::orc::ExecutorSymbolDef::fromPtr(&checked_address);
+    for (const auto &helper : loaded_fp_helpers())
+      symbols[jit->mangleAndIntern(helper.name)] =
+          llvm::orc::ExecutorSymbolDef::fromPtr(helper.execute);
+    if (auto err = jit->getMainJITDylib().define(
+            llvm::orc::absoluteSymbols(std::move(symbols))))
+      throw std::runtime_error(llvm::toString(std::move(err)));
     jit->getMainJITDylib().addGenerator(
         checked(llvm::orc::DynamicLibrarySearchGenerator::GetForCurrentProcess(
             jit->getDataLayout().getGlobalPrefix())));
   }
 
   bool valid_access(uint64_t addr, uint32_t width,
-                    SimtsimAotAccess access) const override {
+                    SimtsimRealAccess access) const {
     return addr <= size && width <= size - addr &&
            (!validate || validate(user, addr, width, access));
   }
 
-  // Generated loads/stores have already checked the address and its access
-  // type. memcpy also respects C++ aliasing for a caller-owned byte array.
-  template <class T>
-  T read(uint64_t addr) const {
-    T value;
-    std::memcpy(&value, dmi + addr, sizeof(T));
-    return value;
+  static uint8_t *checked_address(Warp *w, uint32_t lane, uint64_t addr,
+                                  uint32_t width, uint32_t access) {
+    const auto &dispatch = *static_cast<ScheduledWarp *>(w)->dispatch;
+    uint64_t physical = addr;
+    w->remap_stack_addr(&physical);
+    const bool misaligned = (addr & (width - 1)) != 0;
+    const auto kind = static_cast<SimtsimRealAccess>(access);
+    if (!misaligned && dispatch.valid_access(physical, width, kind)) {
+      return dispatch.backing + physical;
+    }
+    if (kind == SIMTSIM_REAL_LOAD) {
+      w->mcause() = misaligned ? LOAD_ADDRESS_MISALIGNED : LOAD_ACCESS_FAULT;
+    } else {
+      w->mcause() =
+          misaligned ? STORE_AMO_ADDRESS_MISALIGNED : STORE_AMO_ACCESS_FAULT;
+    }
+    w->mepc() = w->pc(lane);
+    w->mtval() = addr;
+    return nullptr;
   }
-  template <class T>
-  void write(uint64_t addr, T value) {
-    std::memcpy(dmi + addr, &value, sizeof(T));
+
+  uint32_t instruction(uint64_t pc) const {
+    uint32_t word;
+    std::memcpy(&word, backing + pc, sizeof(word));
+    return word;
   }
-  int64_t ld(uint64_t a) override { return read<int64_t>(a); }
-  int64_t lw(uint64_t a) override { return read<int32_t>(a); }
-  int64_t lh(uint64_t a) override { return read<int16_t>(a); }
-  int64_t lb(uint64_t a) override { return read<int8_t>(a); }
-  uint64_t lwu(uint64_t a) override { return read<uint32_t>(a); }
-  uint64_t lhu(uint64_t a) override { return read<uint16_t>(a); }
-  uint64_t lbu(uint64_t a) override { return read<uint8_t>(a); }
-  void sd(uint64_t a, uint64_t value) override { write(a, value); }
-  void sw(uint64_t a, uint32_t value) override { write(a, value); }
-  void sh(uint64_t a, uint16_t value) override { write(a, value); }
-  void sb(uint64_t a, uint8_t value) override { write(a, value); }
 
   const NativeBlock &compile(uint64_t pc, uint32_t first_word) {
     const auto start = std::chrono::steady_clock::now();
@@ -121,8 +131,8 @@ struct SimtsimAotDispatch final : IF_MEM {
       if (addr == pc) {
         word = first_word;
       } else {
-        if (!valid_access(addr, 4, SIMTSIM_AOT_FETCH)) return false;
-        word = read<uint32_t>(addr);
+        if (!valid_access(addr, 4, SIMTSIM_REAL_FETCH)) return false;
+        word = instruction(addr);
       }
       return true;
     };
@@ -138,17 +148,14 @@ struct SimtsimAotDispatch final : IF_MEM {
   }
 
   int run(uint64_t pc, uint64_t wginfo, uint32_t threads,
-          const StackRemapper &remap, SimtsimAotTrap &trap) {
+          const StackRemapper &remap, SimtsimRealTrap &trap) {
     warps.clear();
     warps.resize((uint64_t{threads} + NUM_THREADS - 1) / NUM_THREADS);
     uint64_t tid = 0;
-    for (auto &state : warps) {
-      auto &w = state.warp;
+    for (auto &w : warps) {
       w.set_wid(tid / NUM_THREADS);
       w.mscratch() = wginfo;
-      w.set_dmem_if(this);
-      w.set_imem_if(this);
-      w.dmi() = dmi;
+      w.dispatch = this;
       w.set_stack_remapper(remap);
       for (int i = 0; i < NUM_THREADS; ++i, ++tid) {
         w.pc(i) = pc;
@@ -158,8 +165,7 @@ struct SimtsimAotDispatch final : IF_MEM {
     for (;;) {
       bool progressed = false;
       size_t completed = 0;
-      for (auto &state : warps) {
-        auto &w = state.warp;
+      for (auto &w : warps) {
         int lane = select_lanes(w);
         if (lane < 0) {
           if (std::ranges::all_of(w.dmask(), [](auto v) {
@@ -168,9 +174,9 @@ struct SimtsimAotDispatch final : IF_MEM {
             ++completed;
             continue;
           }
-          if (state.warp_barrier.value_or(false)) {
+          if (w.warp_barrier.value_or(false)) {
             w.bmask() = w.dmask();
-            state.warp_barrier.reset();
+            w.warp_barrier.reset();
             progressed = true;
           }
           continue;
@@ -179,15 +185,14 @@ struct SimtsimAotDispatch final : IF_MEM {
         uint64_t entry = w.pc(lane);
         auto it = cache.find(entry);
         if (it == cache.end() &&
-            ((entry & 3) || !valid_access(entry, 4, SIMTSIM_AOT_FETCH))) {
+            ((entry & 3) || !valid_access(entry, 4, SIMTSIM_REAL_FETCH))) {
           trap = {entry & 3 ? INSTRUCTION_ADDRESS_MISALIGNED
                             : INSTRUCTION_ACCESS_FAULT,
                   entry, entry};
           return 1;
         }
-        const auto &block = it == cache.end()
-                                ? compile(entry, read<uint32_t>(entry))
-                                : it->second;
+        const auto &block =
+            it == cache.end() ? compile(entry, instruction(entry)) : it->second;
         w.resume_issue_clock(cycle);
         auto result = block.execute(&w);
         stats.native_block_calls++;
@@ -197,84 +202,88 @@ struct SimtsimAotDispatch final : IF_MEM {
           trap = {w.mcause(), w.mepc(), w.mtval()};
           return 1;
         }
-        if (!state.warp_barrier.has_value() && w.bmask()[lane])
-          state.warp_barrier = block.warp_barrier;
+        if (!w.warp_barrier.has_value() && w.bmask()[lane])
+          w.warp_barrier = block.warp_barrier;
       }
       if (!progressed) {
         if (completed == warps.size()) return 0;
         // A whole warp exited before its peers' work-group barrier.
         if (completed) return -1;
-        for (auto &state : warps) {
-          state.warp.bmask() = state.warp.dmask();
-          state.warp_barrier.reset();
+        for (auto &w : warps) {
+          w.bmask() = w.dmask();
+          w.warp_barrier.reset();
         }
       }
     }
   }
 
-  uint64_t size, private_cycle = 0;
   uint64_t &cycle;
-  SimtsimAotValidate validate;
-  void *user;
   std::unique_ptr<llvm::TargetMachine> target;
   std::unique_ptr<llvm::orc::LLJIT> jit;
   std::unordered_map<uint64_t, NativeBlock> cache;
   std::vector<ScheduledWarp> warps;
-  SimtsimAotStats stats{};
+  SimtsimRealStats stats{};
 };
 
-SimtsimAotDispatch *simtsim_aot_create(uint8_t *backing, uint64_t size,
-                                       SimtsimAotValidate validate,
-                                       void *user) {
-  return simtsim_aot_create_with_clock(backing, size, validate, user, nullptr);
-}
+}  // namespace
 
-SimtsimAotDispatch *simtsim_aot_create_with_clock(uint8_t *backing,
-                                                  uint64_t size,
-                                                  SimtsimAotValidate validate,
-                                                  void *user,
-                                                  uint64_t *device_cycle) {
-  if (!backing || (reinterpret_cast<uintptr_t>(backing) & 7) || !size ||
-      size > PTRDIFF_MAX)
-    return nullptr;
-  try {
-    return new SimtsimAotDispatch(backing, size, validate, user, device_cycle);
-  } catch (const std::exception &e) {
-    std::fprintf(stderr, "SIMTSim AOT initialization failed: %s\n", e.what());
-    return nullptr;
-  }
-}
-
-void simtsim_aot_destroy(SimtsimAotDispatch *dispatch) { delete dispatch; }
-
-int simtsim_aot_run_workgroup(SimtsimAotDispatch *dispatch, uint64_t pc,
-                              uint64_t wginfo, uint32_t threads,
-                              uint64_t stack_base,
-                              uint32_t stack_bytes_per_thread,
-                              SimtsimAotTrap *trap) {
-  if (!dispatch || !threads || threads > threads_per_sm || !trap) return -1;
+int simtsim_real_launch_kernel(const SimtsimRealMemory *memory, uint64_t pc,
+                               uint64_t slot, const WGInfo *info,
+                               int remap_stack, uint64_t *device_cycle,
+                               SimtsimRealTrap *trap, SimtsimRealStats *stats) {
+  if (!trap) return -1;
   *trap = {};
+  if (stats) *stats = {};
+  if (!memory || !memory->backing ||
+      (reinterpret_cast<uintptr_t>(memory->backing) & 7) ||
+      memory->size > PTRDIFF_MAX || !info || !info->dim || info->dim > 3 ||
+      (slot & 7) || slot > memory->size ||
+      sizeof(*info) > memory->size - slot ||
+      (memory->validate && !memory->validate(memory->user, slot, sizeof(*info),
+                                             SIMTSIM_REAL_STORE)))
+    return -1;
+  uint32_t threads = 1;
+  for (int i = 0; i < 3; ++i) {
+    if (!info->num_groups[i] || !info->local_size[i] ||
+        info->local_size[i] > threads_per_sm / threads)
+      return -1;
+    threads *= info->local_size[i];
+  }
+  if (threads != info->num_threads) return -1;
   StackRemapper remap;
-  if (stack_bytes_per_thread) {
-    uint64_t length = uint64_t{threads_per_sm} * stack_bytes_per_thread;
-    if (!std::has_single_bit(stack_bytes_per_thread) ||
-        stack_bytes_per_thread < 8 || (stack_base & (length - 1)))
+  if (remap_stack) {
+    uint64_t length = uint64_t{threads_per_sm} * info->stack_size;
+    if (!std::has_single_bit(info->stack_size) || info->stack_size < 8 ||
+        (info->stack_base & (length - 1)))
       return -1;
     remap.enable = true;
     remap.stack_group_size = threads_per_sm;
-    remap.stack_start = stack_base;
-    remap.stack_end = stack_base + length - 1;
-    remap.stack_size_per_thread = stack_bytes_per_thread;
+    remap.stack_start = info->stack_base;
+    remap.stack_end = info->stack_base + length - 1;
+    remap.stack_size_per_thread = info->stack_size;
     remap.init();
   }
   try {
-    return dispatch->run(pc, wginfo, threads, remap, *trap);
+    uint64_t private_cycle = 0;
+    Dispatch dispatch(*memory, device_cycle ? *device_cycle : private_cycle);
+    bool trapped = false;
+    WGInfo grid = *info;
+    std::fill_n(grid.wg_id, 3, 0);
+    int result = execute_loaded_kernel(
+        pc, slot, memory->backing, memory->size, grid, 0, GroupOrder::ZFirst,
+        [&](auto entry, auto addr, auto count) {
+          SimtsimRealTrap fault{};
+          int rc = dispatch.run(entry, addr, count, remap, fault);
+          if (rc > 0 && !trapped) {
+            *trap = fault;
+            trapped = true;
+          }
+          return rc;
+        });
+    if (stats) *stats = dispatch.stats;
+    return result;
   } catch (const std::exception &e) {
-    std::fprintf(stderr, "SIMTSim AOT execution failed: %s\n", e.what());
+    std::fprintf(stderr, "SIMTSim REAL execution failed: %s\n", e.what());
     return -1;
   }
-}
-
-SimtsimAotStats simtsim_aot_stats(const SimtsimAotDispatch *dispatch) {
-  return dispatch ? dispatch->stats : SimtsimAotStats{};
 }
