@@ -94,6 +94,12 @@ class Warp {
 
   void set_stack_remapper(const StackRemapper &r);
   void remap_stack_addr(uint64_t *addr) const;
+  void set_join_pc(uint64_t pc) { join_pc_ = pc; }
+  void resume_issue_clock(uint64_t cycle) {
+    // Other warps advanced the device clock without retiring on this warp.
+    instret_bias_ -= cycle - minstret_;
+    minstret_ = cycle;
+  }
 
   void dump() const;
 
@@ -105,6 +111,12 @@ class Warp {
   uint64_t mcause_;
   uint64_t mtval_;
   uint64_t minstret_;
+  uint64_t instret_bias_ = 0;
+  uint64_t subgroup_size_ = 0;
+  std::array<uint64_t, 3> group_id_{}, local_size_{}, global_offset_{};
+  std::array<std::array<uint64_t, NUM_THREADS>, 3> local_id_{};
+  /* First PC at which another runnable lane can rejoin the current block. */
+  uint64_t join_pc_ = UINT64_MAX;
 
   /* Thread CSR */
   alignas(16) std::array<uint32_t, NUM_THREADS> prio_;

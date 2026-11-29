@@ -12,6 +12,8 @@
 class Warp;
 
 extern "C" uint64_t aot_remap_addr(Warp *w, uint64_t addr);
+extern "C" uint8_t *aot_checked_address(Warp *w, uint32_t lane, uint64_t addr,
+                                       uint32_t width, uint32_t access);
 extern "C" void aot_gfx_rop(Warp *w, uint32_t pos, uint32_t depth,
                             uint32_t color);
 extern "C" uint32_t aot_gfx_tex(Warp *w, uint8_t tex_id, uint32_t u, uint32_t v,
@@ -81,6 +83,7 @@ void register_aot_helpers(llvm::orc::LLJIT &jit) {
   REGISTER_ALL_RM_HELPERS(fcvt_d_lu);
 
   REGISTER_AOT_HELPER(aot_remap_addr);
+  REGISTER_AOT_HELPER(aot_checked_address);
   REGISTER_AOT_HELPER(aot_gfx_rop);
   REGISTER_AOT_HELPER(aot_gfx_tex);
 

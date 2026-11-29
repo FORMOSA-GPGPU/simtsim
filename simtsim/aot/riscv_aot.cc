@@ -75,6 +75,26 @@ extern "C" uint64_t aot_remap_addr(Warp *w, uint64_t addr) {
   return addr;
 }
 
+extern "C" uint8_t *aot_checked_address(Warp *w, uint32_t lane, uint64_t addr,
+                                        uint32_t width, uint32_t access) {
+  uint64_t physical = addr;
+  w->remap_stack_addr(&physical);
+  const bool misaligned = (addr & (width - 1)) != 0;
+  const auto kind = static_cast<SimtsimAotAccess>(access);
+  if (!misaligned && w->dmem_if()->valid_access(physical, width, kind)) {
+    return w->dmi() + physical;
+  }
+  if (kind == SIMTSIM_AOT_LOAD) {
+    w->mcause() = misaligned ? LOAD_ADDRESS_MISALIGNED : LOAD_ACCESS_FAULT;
+  } else {
+    w->mcause() =
+        misaligned ? STORE_AMO_ADDRESS_MISALIGNED : STORE_AMO_ACCESS_FAULT;
+  }
+  w->mepc() = w->pc(lane);
+  w->mtval() = addr;
+  return nullptr;
+}
+
 extern "C" void aot_gfx_rop(Warp *w, uint32_t pos, uint32_t depth,
                             uint32_t color) {
   w->rop_if()->rop_submit(pos, depth, color);
@@ -359,10 +379,11 @@ llvm::Value *AOTBuilder::build_for_active_threads_loop_unroll(
 
     /* Read updated pc from op */
     llvm::Value *pc_val = build_pc_read(warp, i);
+    llvm::BasicBlock *completedBB = builder_->GetInsertBlock();
     builder_->CreateBr(mergeBB);
     builder_->SetInsertPoint(mergeBB);
     llvm::PHINode *phi = builder_->CreatePHI(i64, 2, prefix + "pc.merged");
-    phi->addIncoming(pc_val, bodyBB);
+    phi->addIncoming(pc_val, completedBB);
     phi->addIncoming(curr_pc, checkBB);
     curr_pc = phi;
   }
@@ -1007,11 +1028,24 @@ void AOTBuilder::build_divrem(llvm::Function *func, const RVInstr &instr,
   });
 }
 
+// RISC-V defines MIN / -1 as MIN and MIN % -1 as zero. Dividing by one
+// gives both results without LLVM poison or a host arithmetic exception.
+static llvm::Value *signed_divisor(llvm::IRBuilder<> &builder, llvm::Value *lhs,
+                                   llvm::Value *rhs) {
+  auto *type = llvm::cast<llvm::IntegerType>(lhs->getType());
+  auto *min = llvm::ConstantInt::get(
+      type, llvm::APInt::getSignedMinValue(type->getBitWidth()));
+  auto *overflow = builder.CreateAnd(
+      builder.CreateICmpEQ(lhs, min),
+      builder.CreateICmpEQ(rhs, llvm::ConstantInt::get(type, -1)));
+  return builder.CreateSelect(overflow, llvm::ConstantInt::get(type, 1), rhs);
+}
+
 void AOTBuilder::build_div(llvm::Function *func, const RVInstr &instr) {
   return build_divrem(
       func, instr,
       [&](llvm::Value *a, llvm::Value *b) {
-        return builder_->CreateSDiv(a, b);
+        return builder_->CreateSDiv(a, signed_divisor(*builder_, a, b));
       },
       [&](llvm::Value *rs1) {
         return builder_->getInt64(-1);
@@ -1033,7 +1067,7 @@ void AOTBuilder::build_rem(llvm::Function *func, const RVInstr &instr) {
   return build_divrem(
       func, instr,
       [&](llvm::Value *a, llvm::Value *b) {
-        return builder_->CreateSRem(a, b);
+        return builder_->CreateSRem(a, signed_divisor(*builder_, a, b));
       },
       [&](llvm::Value *rs1) {
         return rs1;
@@ -1188,7 +1222,8 @@ void AOTBuilder::build_divw(llvm::Function *func, const RVInstr &instr) {
     llvm::Value *is_zero = builder_->CreateICmpEQ(rs2_32, i32_0);
     llvm::Value *safe_rs2 =
         builder_->CreateSelect(is_zero, builder_->getInt32(1), rs2_32);
-    llvm::Value *div_res = builder_->CreateSDiv(rs1_32, safe_rs2);
+    llvm::Value *div_res = builder_->CreateSDiv(
+        rs1_32, signed_divisor(*builder_, rs1_32, safe_rs2));
     /* divw by zero returns -1 */
     llvm::Value *res_32 =
         builder_->CreateSelect(is_zero, builder_->getInt32(-1), div_res);
@@ -1213,7 +1248,7 @@ void AOTBuilder::build_divuw(llvm::Function *func, const RVInstr &instr) {
     /* Scalar reference stores divuw as a zero-extended uint32_t. */
     llvm::Value *res_32 =
         builder_->CreateSelect(is_zero, builder_->getInt32(-1), div_res);
-    llvm::Value *res = builder_->CreateZExt(res_32, i64);
+    llvm::Value *res = builder_->CreateIntCast(res_32, i64, loaded_code_);
     build_gpr_write(warp, i, instr.rd(), res);
     build_pc_normal_update(warp, i);
   });
@@ -1230,10 +1265,11 @@ void AOTBuilder::build_remw(llvm::Function *func, const RVInstr &instr) {
     llvm::Value *is_zero = builder_->CreateICmpEQ(rs2_32, i32_0);
     llvm::Value *safe_rs2 =
         builder_->CreateSelect(is_zero, builder_->getInt32(1), rs2_32);
-    llvm::Value *rem_res = builder_->CreateSRem(rs1_32, safe_rs2);
+    llvm::Value *rem_res = builder_->CreateSRem(
+        rs1_32, signed_divisor(*builder_, rs1_32, safe_rs2));
     /* remw by zero returns rs1 */
     llvm::Value *res_32 = builder_->CreateSelect(is_zero, rs1_32, rem_res);
-    llvm::Value *res = builder_->CreateZExt(res_32, i64);
+    llvm::Value *res = builder_->CreateIntCast(res_32, i64, loaded_code_);
     build_gpr_write(warp, i, instr.rd(), res);
     build_pc_normal_update(warp, i);
   });
@@ -1253,10 +1289,30 @@ void AOTBuilder::build_remuw(llvm::Function *func, const RVInstr &instr) {
     llvm::Value *rem_res = builder_->CreateURem(rs1_32, safe_rs2);
     /* remuw by zero returns rs1 */
     llvm::Value *res_32 = builder_->CreateSelect(is_zero, rs1_32, rem_res);
-    llvm::Value *res = builder_->CreateZExt(res_32, i64);
+    llvm::Value *res = builder_->CreateIntCast(res_32, i64, loaded_code_);
     build_gpr_write(warp, i, instr.rd(), res);
     build_pc_normal_update(warp, i);
   });
+}
+
+llvm::Value *AOTBuilder::build_checked_address(llvm::Function *func, int lane,
+                                               llvm::Value *address,
+                                               unsigned width,
+                                               SimtsimAotAccess access) {
+  auto *helper = get_or_create_helper("aot_checked_address", ptrt,
+                                      {ptrt, i32, i64, i32, i32});
+  auto *ptr = builder_->CreateCall(
+      helper, {get_warp_ptr(func), builder_->getInt32(lane), address,
+               builder_->getInt32(width), builder_->getInt32(access)});
+  auto *fault = llvm::BasicBlock::Create(*context_, "memory.fault", func);
+  auto *valid = llvm::BasicBlock::Create(*context_, "memory.valid", func);
+  builder_->CreateCondBr(builder_->CreateIsNull(ptr), fault, valid);
+  builder_->SetInsertPoint(fault);
+  builder_->CreateRet(llvm::ConstantStruct::get(
+      llvm::cast<llvm::StructType>(exec_res_t),
+      {builder_->getInt32(static_cast<int>(ExecResult::State::EXCEPTIONED))}));
+  builder_->SetInsertPoint(valid);
+  return ptr;
 }
 
 /* Generic helper for load instructions */
@@ -1280,8 +1336,17 @@ void AOTBuilder::build_load(llvm::Function *func, const RVInstr &instr,
     llvm::Value *rs1 = build_gpr_read(warp, i, instr.rs1());
     llvm::Value *simm = builder_->getInt64(instr.simm());
     llvm::Value *addr = builder_->CreateAdd(rs1, simm, name + ".addr");
-    addr = build_remap_addr(warp, addr);
-    llvm::Value *res = build_if_mem_read(warp, mem_op, addr);
+    llvm::Value *res;
+    if (loaded_code_) {
+      const unsigned width = 1u << ((instr.inst() >> 12) & 3);
+      auto *ptr = build_checked_address(func, i, addr, width, SIMTSIM_AOT_LOAD);
+      res = builder_->CreateLoad(builder_->getIntNTy(width * 8), ptr);
+      const bool sign_extend = ((instr.inst() >> 14) & 1) == 0;
+      res = builder_->CreateIntCast(res, i64, sign_extend);
+    } else {
+      addr = build_remap_addr(warp, addr);
+      res = build_if_mem_read(warp, mem_op, addr);
+    }
     build_gpr_write(warp, i, instr.rd(), res);
     build_pc_normal_update(warp, i);
   });
@@ -1336,12 +1401,19 @@ void AOTBuilder::build_store(llvm::Function *func, const RVInstr &instr,
     llvm::Value *rs1 = build_gpr_read(warp, i, instr.rs1());
     llvm::Value *simm = builder_->getInt64(instr.simm());
     llvm::Value *addr = builder_->CreateAdd(rs1, simm, name + ".addr");
-    addr = build_remap_addr(warp, addr);
     llvm::Value *rs2 = build_gpr_read(warp, i, instr.rs2());
     llvm::Value *val =
         trunc_type ? builder_->CreateTrunc(rs2, trunc_type, name + ".val")
                    : rs2;
-    build_if_mem_write(warp, mem_op, addr, val);
+    if (loaded_code_) {
+      const unsigned width = val->getType()->getIntegerBitWidth() / 8;
+      auto *ptr =
+          build_checked_address(func, i, addr, width, SIMTSIM_AOT_STORE);
+      builder_->CreateStore(val, ptr);
+    } else {
+      addr = build_remap_addr(warp, addr);
+      build_if_mem_write(warp, mem_op, addr, val);
+    }
     build_pc_normal_update(warp, i);
   });
 }
@@ -1386,6 +1458,7 @@ llvm::Value *AOTBuilder::build_jalr(llvm::Function *func,
     llvm::Value *rs1 = build_gpr_read(warp, i, instr.rs1());
     llvm::Value *simm = builder_->getInt64(instr.simm());
     llvm::Value *next_pc = builder_->CreateAdd(rs1, simm, "jalr.pc");
+    if (loaded_code_) next_pc = builder_->CreateAnd(next_pc, ~uint64_t{1});
     build_gpr_write(warp, i, instr.rd(), curr_pc_plus_4);
     build_pc_write(warp, i, next_pc);
   });
@@ -3185,7 +3258,232 @@ void AOTBuilder::build_thread_csr_write(llvm::Value *warp, int thread,
   }
 }
 
-/* We dont suuport CSR write */
+/* The loaded-code profile follows FORMOSA's lane-ordered CSR operation. A
+ * shared CSR may therefore observe a previous active lane's write. Resolve
+ * the CSR number here so the native block only contains the selected access. */
+bool AOTBuilder::build_loaded_csr(llvm::Function *func, uint32_t word) {
+  const unsigned csr = word >> 20;
+  const unsigned op = (word >> 12) & 7;
+  const unsigned rs1 = (word >> 15) & 31;
+  const unsigned rd = (word >> 7) & 31;
+  struct CsrRange {
+    unsigned first, count;
+    size_t offset, axis_stride, lane_stride;
+  };
+  constexpr CsrRange slots[] = {
+      {0x340, 1, offsetof(Warp, mscratch_), 0, 0},
+      {0x341, 1, offsetof(Warp, mepc_), 0, 0},
+      {0x342, 1, offsetof(Warp, mcause_), 0, 0},
+      {0x343, 1, offsetof(Warp, mtval_), 0, 0},
+      {0xb02, 1, offsetof(Warp, instret_bias_), 0, 0},
+      {0xbc0, 1, offsetof(Warp, subgroup_size_), 0, 0},
+      {0xbd0, 3, offsetof(Warp, local_id_), NUM_THREADS * 8, 8},
+      {0xbf0, 3, offsetof(Warp, group_id_), 8, 0},
+      {0xbf4, 3, offsetof(Warp, local_size_), 8, 0},
+      {0xbf8, 3, offsetof(Warp, global_offset_), 8, 0},
+  };
+  const CsrRange *slot = nullptr;
+  for (const auto &range : slots) {
+    if (csr >= range.first && csr - range.first < range.count) {
+      slot = &range;
+      break;
+    }
+  }
+  llvm::Value *warp = get_warp_ptr(func);
+  llvm::Value *uniform = nullptr;
+  const bool fp = csr >= 1 && csr <= 3;
+  const unsigned fp_shift = csr == 2 ? 5 : 0;
+  const unsigned fp_mask = csr == 1 ? 31 : csr == 2 ? 7 : 255;
+  if (!slot && !fp) {
+    switch (csr) {
+      case 0xb00:  // mcycle
+      case 0xc00:  // cycle
+        uniform = build_minstret_read(warp);
+        break;
+      case 0xfc0:  // xwid
+        uniform = builder_->CreateZExt(
+            build_per_warp_csr_i32_read(warp, offsetof(Warp, wid_), "wid"),
+            i64);
+        break;
+      case 0xfc2:  // xactivemask
+        uniform = i64_0;
+        for (int lane = 0; lane < NUM_THREADS; ++lane) {
+          auto *active =
+              builder_->CreateZExt(build_amask_read(warp, lane), i64);
+          uniform =
+              builder_->CreateOr(uniform, builder_->CreateShl(active, lane));
+        }
+        break;
+      case 0xfe0:  // xlanes
+        uniform = builder_->getInt64(NUM_THREADS);
+        break;
+      case 0xfd0:  // xlaneid
+      case 0xf14:  // mhartid
+        break;
+      default:
+        return false;
+    }
+  }
+  build_for_active_threads_loop_unroll(func, [&](int lane) {
+    llvm::Value *old = uniform;
+    llvm::Value *ptr = nullptr;
+    llvm::Value *fp_old = nullptr;
+    if (slot) {
+      const size_t offset = slot->offset +
+                            (csr - slot->first) * slot->axis_stride +
+                            lane * slot->lane_stride;
+      ptr = get_per_warp_csr_ptr(warp, offset, "csr");
+      old = builder_->CreateLoad(i64, ptr);
+      if (csr == 0xb02)
+        old = builder_->CreateAdd(old, build_minstret_read(warp));
+    } else if (fp) {
+      fp_old = build_fcsr_read(warp, lane);
+      auto *field =
+          builder_->CreateAnd(builder_->CreateLShr(fp_old, fp_shift), fp_mask);
+      old = builder_->CreateZExt(field, i64);
+    } else if (!uniform) {
+      old = csr == 0xfd0 ? builder_->getInt64(lane)
+                         : build_mhartid_read(warp, lane);
+    }
+    if ((slot || fp) && ((op & 3) == 1 || rs1 != 0)) {
+      llvm::Value *v =
+          (op & 4) ? builder_->getInt64(rs1) : build_gpr_read(warp, lane, rs1);
+      if ((op & 3) == 2) v = builder_->CreateOr(old, v);
+      if ((op & 3) == 3) v = builder_->CreateAnd(old, builder_->CreateNot(v));
+      if (fp) {
+        auto *field =
+            builder_->CreateAnd(builder_->CreateTrunc(v, i32), fp_mask);
+        auto *keep = builder_->CreateAnd(fp_old, ~(fp_mask << fp_shift));
+        build_fcsr_write(
+            warp, lane,
+            builder_->CreateOr(keep, builder_->CreateShl(field, fp_shift)));
+      } else {
+        if (csr == 0xb02) v = builder_->CreateSub(v, build_minstret_read(warp));
+        builder_->CreateStore(v, ptr);
+      }
+    }
+    build_gpr_write(warp, lane, rd, old);
+    build_pc_normal_update(warp, lane);
+  });
+  return true;
+}
+
+/* The original decoder assumes compiler-produced input and tolerates reserved
+ * fields. A loaded compute image must raise an illegal-instruction trap for
+ * reserved encodings, including graphics opcodes and FP-register operations
+ * outside the Zfinx/Zdinx profile. */
+static bool valid_compute_encoding(const RVInstr &inst, uint32_t word) {
+  if (inst.type() == UNDEF) return false;
+  const unsigned funct3 = (word >> 12) & 7;
+  const unsigned funct7 = word >> 25;
+  const unsigned rs2 = (word >> 20) & 31;
+  switch (word & 0x7f) {
+    case 0x13:  // OP-IMM: RV64 shifts have a six-bit shift amount.
+      if (funct3 == 1) return (funct7 >> 1) == 0;
+      if (funct3 == 5) return (funct7 >> 1) == 0 || (funct7 >> 1) == 0x10;
+      break;
+    case 0x1b:  // OP-IMM-32
+      if (funct3 == 1) return funct7 == 0;
+      if (funct3 == 5) return funct7 == 0 || funct7 == 0x20;
+      break;
+    case 0x33:  // OP and Zicond
+      if (funct7 == 7) return funct3 == 5 || funct3 == 7;
+      [[fallthrough]];
+    case 0x3b:  // OP-32
+      return funct7 == 0 || funct7 == 1 ||
+             (funct7 == 0x20 && (funct3 == 0 || funct3 == 5));
+    case 0x2f:  // AMO.W / AMO.D
+      return funct3 == 2 || funct3 == 3;
+    case 0x67:
+      return funct3 == 0;
+    case 0x73:
+      return word == 0x73;  // ECALL; CSR instructions are handled separately.
+    case 0x2b:
+      switch (inst.type()) {
+        case FSA_PRI_RESET:
+          return word == 0x0200002b;
+        case FSA_PRI_LOWER_N:
+          return (word & 0xfc0fffff) == 0x302b;
+        case FSA_PRI_RAISE_N:
+          return (word & 0xfc0fffff) == 0x502b;
+        case FSA_BAR:
+          return word == 0x102b || word == 0x10102b;
+        default:
+          return false;
+      }
+    case 0x0b:  // Graphics unit
+    case 0x07:  // LOAD-FP
+    case 0x27:  // STORE-FP
+      return false;
+    case 0x53:
+      switch (funct7 & ~1u) {
+        case 0x70:
+          return rs2 == 0 && funct3 == 1;  // FCLASS
+        case 0x78:
+          return false;  // FMV to an FP register.
+        case 0x14:
+          return funct3 <= 1;  // FMIN, FMAX
+        case 0x2c:
+          if (rs2 != 0) return false;
+          break;  // FSQRT
+        case 0x20:
+          if (rs2 != (1u - (funct7 & 1))) return false;
+          break;
+      }
+      [[fallthrough]];
+    case 0x43:
+    case 0x47:
+    case 0x4b:
+    case 0x4f:
+      return funct3 != 5 && funct3 != 6;
+  }
+  return true;
+}
+
+bool AOTBuilder::build_loaded_special(llvm::Function *func, const RVInstr &inst,
+                                      uint32_t word, uint64_t pc) {
+  auto *warp = get_warp_ptr(func);
+  const unsigned funct3 = (word >> 12) & 7;
+  if ((word & 0x7f) == 0x73 && (funct3 & 3) && build_loaded_csr(func, word))
+    return true;
+  if ((word & 0x707f) == 0x0f) {  // FENCE
+    builder_->CreateFence(llvm::AtomicOrdering::SequentiallyConsistent);
+    build_for_active_threads_loop_unroll(func, [&](int lane) {
+      build_pc_normal_update(warp, lane);
+    });
+    return true;
+  }
+  if ((word & 0xf800007f) == 0x2800002f && (funct3 == 2 || funct3 == 3)) {
+    const unsigned width = 1u << funct3;
+    auto *type = builder_->getIntNTy(width * 8);
+    build_for_active_threads_loop_unroll(func, [&](int lane) {
+      auto *addr = build_checked_address(func, lane,
+                                         build_gpr_read(warp, lane, inst.rs1()),
+                                         width, SIMTSIM_AOT_ATOMIC);
+      auto *compare = builder_->CreateTruncOrBitCast(
+          build_gpr_read(warp, lane, inst.rd()), type);
+      auto *desired = builder_->CreateTruncOrBitCast(
+          build_gpr_read(warp, lane, inst.rs2()), type);
+      auto order = llvm::AtomicOrdering::SequentiallyConsistent;
+      auto *pair = builder_->CreateAtomicCmpXchg(
+          addr, compare, desired, llvm::Align(width), order, order);
+      auto *old = builder_->CreateExtractValue(pair, 0);
+      build_gpr_write(warp, lane, inst.rd(),
+                      builder_->CreateSExtOrTrunc(old, i64));
+      build_pc_normal_update(warp, lane);
+    });
+    return true;
+  }
+  if (valid_compute_encoding(inst, word)) return false;
+  build_mcause_write(warp, builder_->getInt64(ILLEGAL_INSTRUCTION));
+  build_mepc_write(warp, builder_->getInt64(pc));
+  build_mtval_write(warp, builder_->getInt64(word));
+  builder_->CreateRet(
+      build_ret_exec_result(func, ExecResult::State::EXCEPTIONED, i64_0));
+  return true;
+}
+
+/* Legacy ELF execution supports CSR reads. */
 void AOTBuilder::build_csrxx(llvm::Function *func, const RVInstr &instr) {
   llvm::Value *warp = get_warp_ptr(func);
   if (instr.csr() < CSRFIELD_CORE_END) {
@@ -3242,6 +3540,11 @@ void AOTBuilder::build_fsa_pri_lower_n(llvm::Function *func,
     llvm::Value *prio_val = build_prio_read(warp, i);
     llvm::Value *rs2_const = builder_->getInt32(instr.rs2());
     prio_val = builder_->CreateSub(prio_val, rs2_const, "prio.lower");
+    if (loaded_code_) {
+      build_prio_write(warp, i, builder_->CreateAnd(prio_val, 0xff));
+      build_pc_normal_update(warp, i);
+      return;
+    }
     llvm::Value *lt_0 = builder_->CreateICmpSLT(prio_val, i32_0);
     prio_val =
         builder_->CreateSelect(lt_0, i32_0, prio_val, "prio.lower.select");
@@ -3257,6 +3560,11 @@ void AOTBuilder::build_fsa_pri_raise_n(llvm::Function *func,
     llvm::Value *prio_val = build_prio_read(warp, i);
     llvm::Value *rs2_const = builder_->getInt32(instr.rs2());
     prio_val = builder_->CreateAdd(prio_val, rs2_const, "prio.raise");
+    if (loaded_code_) {
+      build_prio_write(warp, i, builder_->CreateAnd(prio_val, 0xff));
+      build_pc_normal_update(warp, i);
+      return;
+    }
     llvm::Value *const_6 = builder_->getInt32(6);
     llvm::Value *gt_6 = builder_->CreateICmpSGT(prio_val, const_6);
     prio_val =
@@ -3512,8 +3820,10 @@ void AOTBuilder::build_amo_w(llvm::Function *func, const RVInstr &instr,
     llvm::Value *rs1 = build_gpr_read(warp, i, instr.rs1());
     llvm::Value *rs2 = build_gpr_read(warp, i, instr.rs2());
 
-    llvm::Value *dmi = build_dmi_read(warp);
-    llvm::Value *addr = builder_->CreateGEP(i8, dmi, rs1);
+    llvm::Value *addr =
+        loaded_code_
+            ? build_checked_address(func, i, rs1, 4, SIMTSIM_AOT_ATOMIC)
+            : builder_->CreateGEP(i8, build_dmi_read(warp), rs1);
     llvm::Value *rs2_32 = builder_->CreateTrunc(rs2, i32);
     llvm::Value *res_32 =
         builder_->CreateAtomicRMW(op, addr, rs2_32, llvm::Align(4),
@@ -3533,8 +3843,10 @@ void AOTBuilder::build_amo_d(llvm::Function *func, const RVInstr &instr,
     llvm::Value *rs1 = build_gpr_read(warp, i, instr.rs1());
     llvm::Value *rs2 = build_gpr_read(warp, i, instr.rs2());
 
-    llvm::Value *dmi = build_dmi_read(warp);
-    llvm::Value *addr = builder_->CreateGEP(i8, dmi, rs1);
+    llvm::Value *addr =
+        loaded_code_
+            ? build_checked_address(func, i, rs1, 8, SIMTSIM_AOT_ATOMIC)
+            : builder_->CreateGEP(i8, build_dmi_read(warp), rs1);
     llvm::Value *res =
         builder_->CreateAtomicRMW(op, addr, rs2, llvm::Align(8),
                                   llvm::AtomicOrdering::SequentiallyConsistent);
@@ -4128,15 +4440,14 @@ std::unique_ptr<llvm::TargetMachine> AOTBuilder::get_target_machine() {
   return tm;
 }
 
-void AOTBuilder::optimize_module() {
+static void optimize(llvm::Module &module, llvm::TargetMachine &target,
+                     llvm::OptimizationLevel level) {
   llvm::LoopAnalysisManager LAM;
   llvm::FunctionAnalysisManager FAM;
   llvm::CGSCCAnalysisManager CGAM;
   llvm::ModuleAnalysisManager MAM;
-  auto TM = get_target_machine();
-
-  module_->setDataLayout((*TM).createDataLayout());
-  llvm::PassBuilder PB(TM.get());
+  module.setDataLayout(target.createDataLayout());
+  llvm::PassBuilder PB(&target);
 
   /* Register all analyses */
   PB.registerModuleAnalyses(MAM);
@@ -4145,9 +4456,11 @@ void AOTBuilder::optimize_module() {
   PB.registerLoopAnalyses(LAM);
   PB.crossRegisterProxies(LAM, FAM, CGAM, MAM);
 
-  llvm::ModulePassManager MPM =
-      PB.buildPerModuleDefaultPipeline(llvm::OptimizationLevel::O3);
-  MPM.run(*module_, MAM);
+  PB.buildPerModuleDefaultPipeline(level).run(module, MAM);
+}
+
+void AOTBuilder::optimize_module() {
+  optimize(*module_, *get_target_machine(), llvm::OptimizationLevel::O3);
 }
 
 AOTBuilder::InstType AOTBuilder::is_terminate(InstrType type) {
@@ -4209,35 +4522,33 @@ void AOTBuilder::terminator_with_target_uncond(llvm::Function *func,
   build_block_call(TBB, target_it->second, get_warp_ptr(func));
 }
 
+llvm::Value *AOTBuilder::build_branch(llvm::Function *func,
+                                      const RVInstr &inst) {
+  switch (inst.type()) {
+    case BEQ:
+      return build_beq(func, inst);
+    case BNE:
+      return build_bne(func, inst);
+    case BLT:
+      return build_blt(func, inst);
+    case BGE:
+      return build_bge(func, inst);
+    case BLTU:
+      return build_bltu(func, inst);
+    case BGEU:
+      return build_bgeu(func, inst);
+    default:
+      fmt::print("Unsupported terminator with target type\n");
+      abort();
+  }
+}
+
 void AOTBuilder::terminator_with_target_cond(llvm::Function *func,
                                              const RVInstr &inst, uint64_t pc) {
 #ifdef SIMTSIM_TRACE
   build_trace_instr(func, get_instr_class(inst));
 #endif
-  llvm::Value *cond = nullptr;
-  switch (inst.type()) {
-    case BEQ:
-      cond = build_beq(func, inst);
-      break;
-    case BNE:
-      cond = build_bne(func, inst);
-      break;
-    case BLT:
-      cond = build_blt(func, inst);
-      break;
-    case BGE:
-      cond = build_bge(func, inst);
-      break;
-    case BLTU:
-      cond = build_bltu(func, inst);
-      break;
-    case BGEU:
-      cond = build_bgeu(func, inst);
-      break;
-    default:
-      fmt::print("Unsupported terminator with target type\n");
-      abort();
-  }
+  llvm::Value *cond = build_branch(func, inst);
   build_check_uniform_opt_return(func);
   uint64_t taken_addr = get_branch_target(inst, pc);
   uint64_t not_taken_addr = pc + 4;
@@ -4349,6 +4660,104 @@ void AOTBuilder::translate(const std::vector<ExecSection> &sections) {
   }
 
   verify_module();
+}
+
+void AOTBuilder::build_join_check(llvm::Function *func, uint64_t pc) {
+  auto *join = build_per_warp_csr_i64_read(get_warp_ptr(func),
+                                           offsetof(Warp, join_pc_), "join.pc");
+  auto *resume = llvm::BasicBlock::Create(*context_, "join", func);
+  auto *next = llvm::BasicBlock::Create(*context_, "continue", func);
+  builder_->CreateCondBr(builder_->CreateICmpEQ(join, builder_->getInt64(pc)),
+                         resume, next);
+  builder_->SetInsertPoint(resume);
+  builder_->CreateRet(
+      build_ret_exec_result(func, ExecResult::State::DIVERGED, i64_0));
+  builder_->SetInsertPoint(next);
+}
+
+void AOTBuilder::build_target_alignment_check(llvm::Function *func,
+                                              uint64_t pc) {
+  auto *warp = get_warp_ptr(func);
+  for (int lane = 0; lane < NUM_THREADS; ++lane) {
+    auto *active = builder_->CreateICmpNE(build_amask_read(warp, lane), i32_0);
+    auto *target = build_pc_read(warp, lane);
+    auto *misaligned =
+        builder_->CreateICmpNE(builder_->CreateAnd(target, 3), i64_0);
+    auto *trap = llvm::BasicBlock::Create(*context_, "bad.target", func);
+    auto *next = llvm::BasicBlock::Create(*context_, "target.ok", func);
+    builder_->CreateCondBr(builder_->CreateAnd(active, misaligned), trap, next);
+    builder_->SetInsertPoint(trap);
+    build_mcause_write(warp,
+                       builder_->getInt64(INSTRUCTION_ADDRESS_MISALIGNED));
+    build_mepc_write(warp, builder_->getInt64(pc));
+    build_mtval_write(warp, target);
+    builder_->CreateRet(
+        build_ret_exec_result(func, ExecResult::State::EXCEPTIONED, i64_0));
+    builder_->SetInsertPoint(next);
+  }
+}
+
+llvm::Expected<AOTFunc> AOTBuilder::compile_loaded_block(
+    llvm::orc::LLJIT &jit, llvm::TargetMachine &target, uint64_t start,
+    llvm::function_ref<bool(uint64_t, uint32_t &)> fetch, bool &warp_barrier) {
+  loaded_code_ = true;
+  const std::string name = func_name(start);
+  auto *func = build_start_aot(name);
+  auto *warp = get_warp_ptr(func);
+  // Bound compilation latency for long straight-line programs. The next
+  // instruction is a valid entry, even in the middle of a previous block.
+  constexpr unsigned max_instructions = 64;
+  for (unsigned n = 0; n < max_instructions; ++n) {
+    uint64_t pc = start + n * 4;
+    uint32_t word;
+    if (!fetch(pc, word)) break;
+    if (n) build_join_check(func, pc);
+    build_minstret_write(warp, builder_->CreateAdd(build_minstret_read(warp),
+                                                   builder_->getInt64(1)));
+    RVInstr inst{};
+    decode(&inst, word);
+    if (build_loaded_special(func, inst, word, pc)) {
+      if (builder_->GetInsertBlock()->getTerminator()) break;
+      continue;
+    }
+    const auto type = inst.type();
+    if (type == JALR ||
+        is_terminate(type) == InstType::TERMINATOR_WITH_TARGET) {
+      if (type == JALR) {
+        build_jalr(func, inst);
+      } else if (type == JAL) {
+        build_jal(func, inst);
+      } else {
+        build_branch(func, inst);
+      }
+      if (type == JALR || (inst.simm() & 3))
+        build_target_alignment_check(func, pc);
+      break;
+    }
+    if (type == ECALL || type == FSA_BAR) {
+      warp_barrier = type == FSA_BAR && (word >> 20) == 1;
+      terminator(func, inst);
+      break;
+    }
+    build_instr(func, inst);
+    if (type == FSA_PRI_RAISE_N || type == FSA_PRI_LOWER_N ||
+        type == FSA_PRI_RESET)
+      break;
+  }
+  if (!builder_->GetInsertBlock()->getTerminator()) {
+    builder_->CreateRet(
+        build_ret_exec_result(func, ExecResult::State::DIVERGED, i64_0));
+  }
+  module_->setTargetTriple(jit.getTargetTriple().str());
+  if (llvm::verifyModule(*module_, &llvm::errs())) {
+    return llvm::createStringError("invalid translated SIMTSim block");
+  }
+  optimize(*module_, target, llvm::OptimizationLevel::O2);
+  builder_.reset();
+  if (auto err = jit.addIRModule({take_module(), take_context()})) return err;
+  auto symbol = jit.lookup(name);
+  if (!symbol) return symbol.takeError();
+  return symbol->toPtr<AOTFunc>();
 }
 
 void AOTBuilder::finalize() {
