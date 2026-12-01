@@ -48,16 +48,9 @@ struct SimDevice : public IF_MEM {
 
   void validate_config(const SimDeviceConfig &cfg);
 
-  bool update_id(unsigned int &x, unsigned int &y, unsigned int &z,
-                 unsigned int num_x, unsigned int num_y, unsigned int num_z);
-
-  static unsigned int calc_block_id(unsigned int x, unsigned int y,
-                                    unsigned int z, unsigned int num_x,
-                                    unsigned int num_y);
-
-  int launch_batch_workgroup(int usc_id, int num_wg, Program *k,
-                             uint64_t trampoline, Dim3 start_id, Dim3 wg_dim,
-                             Dim3 kernel_dim, TraceStats *stats = nullptr);
+  WGInfo kernel_info(Dim3 global, Dim3 local, uint64_t trampoline) const;
+  int execute_kernel(USCSim &usc, uint64_t entry, uint64_t slot, WGInfo info,
+                     TraceStats &stats, uint64_t limit = 0);
 
   int load_elf(Program *k);
   void set_pointer(PtrType ptr, uint64_t value);
