@@ -3,10 +3,17 @@ function(add_catch_unit_test name source)
   target_link_libraries(${name} PRIVATE simtsim Catch2::Catch2WithMain)
 endfunction()
 
-function(add_standalone_unit_test name source)
+function(add_standalone_unit_test name source library)
   add_executable(${name} ${source})
-  target_link_libraries(${name} PRIVATE simtsim)
+  target_link_libraries(${name} PRIVATE ${library})
 endfunction()
+
+if(SIMTSIM_REAL_ONLY)
+  add_standalone_unit_test(real_test real_test.cc simtsim::real)
+  target_compile_features(real_test PRIVATE cxx_std_20)
+  add_test(NAME real COMMAND real_test)
+  return()
+endif()
 
 # The scalar AOT, SIMD interpreter, CUDA interpreter and gfx paths are warp=4
 # only; their tests are gated on the configured warp size
@@ -36,7 +43,7 @@ endif()
 
 if(HOST_HAS_CUDA)
   if(SIMTSIM_WARP_SIZE EQUAL 4)
-    add_standalone_unit_test(cuda_inst_test cuda_inst_test.cu)
+    add_standalone_unit_test(cuda_inst_test cuda_inst_test.cu simtsim)
     target_sources(
       cuda_inst_test
       PRIVATE "${PROJECT_SOURCE_DIR}/simtsim/cuda/instr.cu"
@@ -59,7 +66,7 @@ if(HOST_HAS_CUDA)
     add_test(NAME cuda_inst_test COMMAND cuda_inst_test)
   endif()
 
-  add_standalone_unit_test(aot_cuda_inst_test aot_cuda_inst_test.cc)
+  add_standalone_unit_test(aot_cuda_inst_test aot_cuda_inst_test.cc simtsim)
   target_link_libraries(aot_cuda_inst_test PRIVATE CUDA::cuda_driver)
   add_test(NAME aot_cuda_inst_test COMMAND aot_cuda_inst_test)
 endif()

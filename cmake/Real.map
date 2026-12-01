@@ -1,0 +1,7 @@
+{
+  global:
+    simtsim_create_loaded_device;
+    simtsim_launch_loaded_kernel;
+    simtsim_destroy_loaded_device;
+  local: *;
+};
