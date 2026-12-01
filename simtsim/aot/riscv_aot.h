@@ -17,6 +17,7 @@
 #include "llvm/IR/LLVMContext.h"
 #include "llvm/IR/Module.h"
 #include "llvm/Target/TargetMachine.h"
+#include "real.h"
 #include "riscv_defs.h"
 #include "trace.h"
 
@@ -35,6 +36,8 @@ class AOTBuilder {
 
   /* build entry */
   void build_instr(llvm::Function *func, const RVInstr &instr);
+  bool build_loaded_special(llvm::Function *func, const RVInstr &instr,
+                            uint32_t word, uint64_t pc);
 
   /* building util */
   llvm::Function *build_start_aot(const std::string &func_name);
@@ -142,6 +145,12 @@ class AOTBuilder {
       const std::string &name, llvm::Type *ret_type,
       const std::vector<llvm::Type *> &arg_types);
   void build_csrxx(llvm::Function *func, const RVInstr &instr);
+  bool build_loaded_csr(llvm::Function *func, uint32_t word);
+  bool build_loaded_rounded_fp(llvm::Function *func, const RVInstr &inst,
+                               uint32_t word, uint64_t pc);
+  llvm::Value *build_checked_address(llvm::Function *func, int lane,
+                                     llvm::Value *address, unsigned width,
+                                     SimtsimRealAccess access);
   void build_check_uniform_opt_return(llvm::Function *func);
   /* Set insert point to NTBB, return TBB for future reference */
   llvm::BasicBlock *build_uniform_br_cond_jump(llvm::Function *func,
@@ -308,12 +317,29 @@ class AOTBuilder {
   void verify_module();
 
   void translate(const std::vector<ExecSection> &sections);
+  /* Materialize a block in the dispatch's JIT. Fetch may stop at a mapping
+   * boundary; its caller has already validated the entry PC. */
+  llvm::Expected<AOTFunc> compile_loaded_block(
+      llvm::orc::LLJIT &jit, llvm::TargetMachine &target, uint64_t pc,
+      llvm::function_ref<bool(uint64_t, uint32_t &)> fetch, bool &warp_barrier);
   void finalize();
   const AOTCache &get_aot_cache() const;
   const std::string &get_opt_ir() const;
   const std::string &get_unopt_ir() const;
 
  private:
+  void accrue_invalid(llvm::Value *warp, int lane, llvm::Value *a,
+                      llvm::Value *b, unsigned classes);
+  void build_fminmax(llvm::Function *func, const RVInstr &instr, bool single,
+                     bool maximum);
+  void build_fcmp(llvm::Function *func, const RVInstr &instr, bool single,
+                  llvm::CmpInst::Predicate predicate);
+  bool loaded_code_ = false;
+  void build_join_check(llvm::Function *func, uint64_t pc);
+  void build_trap(llvm::Function *func, uint64_t cause, uint64_t pc,
+                  llvm::Value *tval);
+  void build_target_alignment_check(llvm::Function *func, uint64_t pc);
+  llvm::Value *build_branch(llvm::Function *func, const RVInstr &inst);
   void build_amo_w(llvm::Function *func, const RVInstr &instr,
                    llvm::AtomicRMWInst::BinOp op);
   void build_amo_d(llvm::Function *func, const RVInstr &instr,

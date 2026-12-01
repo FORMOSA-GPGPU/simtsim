@@ -217,6 +217,11 @@ add_library(
   aot/aot_softfloat_helper.cc
 )
 
+target_include_directories(
+  aot_softfloat_helper
+  PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}"
+)
+
 target_link_libraries(
   aot_softfloat_helper
   PRIVATE softfloat::softfloat

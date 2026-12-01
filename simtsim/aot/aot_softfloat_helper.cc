@@ -3,9 +3,7 @@
 #include <bit>
 #include <cstdint>
 
-extern "C" {
-#include "softfloat.h"
-}
+#include "core/softfloat_util.h"
 
 #define AOT_HELPER [[gnu::used, gnu::retain, gnu::visibility("default")]]
 
@@ -217,3 +215,101 @@ DEFINE_FCVT_S_D(_rtz, RM_RTZ)
 DEFINE_FCVT_S_D(_rdn, RM_RDN)
 DEFINE_FCVT_S_D(_rup, RM_RUP)
 DEFINE_FCVT_S_D(_rmm, RM_RMM)
+
+namespace {
+struct FpInputs {
+  uint64_t a, b, c;
+};
+uint64_t register_bits(float32_t value) {
+  return static_cast<int32_t>(value.v);
+}
+uint64_t register_bits(float64_t value) { return value.v; }
+uint64_t register_bits(uint64_t value) { return value; }
+
+template <typename Int, typename Fn, typename Float>
+Int rounded_integer(Fn convert, Float input) {
+  return static_cast<Int>(convert(input, softfloat_roundingMode, true));
+}
+
+template <auto operation>
+uint64_t execute_loaded_fp(uint32_t *fcsr, uint32_t rm, uint64_t a, uint64_t b,
+                           uint64_t c) {
+  // The linked RISC-V SoftFloat specialization uses thread-local state.
+  const auto previous_rm = softfloat_roundingMode;
+  const auto previous_flags = softfloat_exceptionFlags;
+  softfloat_init(rm);
+  const uint64_t result = register_bits(operation(FpInputs{a, b, c}));
+  *fcsr |= softfloat_exceptionFlags;
+  softfloat_exceptionFlags = previous_flags;
+  softfloat_roundingMode = previous_rm;
+  return result;
+}
+}  // namespace
+
+// Each entry is a distinct native callee. Translation resolves its name once.
+std::span<const LoadedFpHelper> loaded_fp_helpers() {
+#define FP(op, arity, expr)                                    \
+  {                                                            \
+    op, "aot_" #op, arity, execute_loaded_fp<[](FpInputs in) { \
+      return expr;                                             \
+    }>                                                         \
+  }
+  constexpr uint64_t sign_s = UINT32_C(1) << 31;
+  constexpr uint64_t sign_d = UINT64_C(1) << 63;
+  static constexpr LoadedFpHelper helpers[] = {
+      FP(FADD_S, 2, f32_add(to_float32(in.a), to_float32(in.b))),
+      FP(FSUB_S, 2, f32_sub(to_float32(in.a), to_float32(in.b))),
+      FP(FMUL_S, 2, f32_mul(to_float32(in.a), to_float32(in.b))),
+      FP(FDIV_S, 2, f32_div(to_float32(in.a), to_float32(in.b))),
+      FP(FSQRT_S, 1, f32_sqrt(to_float32(in.a))),
+      FP(FADD_D, 2, f64_add(to_float64(in.a), to_float64(in.b))),
+      FP(FSUB_D, 2, f64_sub(to_float64(in.a), to_float64(in.b))),
+      FP(FMUL_D, 2, f64_mul(to_float64(in.a), to_float64(in.b))),
+      FP(FDIV_D, 2, f64_div(to_float64(in.a), to_float64(in.b))),
+      FP(FSQRT_D, 1, f64_sqrt(to_float64(in.a))),
+      FP(FMADD_S, 3,
+         f32_mulAdd(to_float32(in.a), to_float32(in.b), to_float32(in.c))),
+      FP(FMSUB_S, 3,
+         f32_mulAdd(to_float32(in.a), to_float32(in.b),
+                    to_float32(in.c ^ sign_s))),
+      FP(FNMSUB_S, 3,
+         f32_mulAdd(to_float32(in.a ^ sign_s), to_float32(in.b),
+                    to_float32(in.c))),
+      FP(FNMADD_S, 3,
+         f32_mulAdd(to_float32(in.a ^ sign_s), to_float32(in.b),
+                    to_float32(in.c ^ sign_s))),
+      FP(FCVT_W_S, 1, rounded_integer<int32_t>(f32_to_i32, to_float32(in.a))),
+      FP(FCVT_WU_S, 1, rounded_integer<int32_t>(f32_to_ui32, to_float32(in.a))),
+      FP(FCVT_L_S, 1, rounded_integer<int64_t>(f32_to_i64, to_float32(in.a))),
+      FP(FCVT_LU_S, 1,
+         rounded_integer<uint64_t>(f32_to_ui64, to_float32(in.a))),
+      FP(FCVT_S_W, 1, i32_to_f32(static_cast<int32_t>(in.a))),
+      FP(FCVT_S_WU, 1, ui32_to_f32(static_cast<uint32_t>(in.a))),
+      FP(FCVT_S_L, 1, i64_to_f32(static_cast<int64_t>(in.a))),
+      FP(FCVT_S_LU, 1, ui64_to_f32(in.a)),
+      FP(FMADD_D, 3,
+         f64_mulAdd(to_float64(in.a), to_float64(in.b), to_float64(in.c))),
+      FP(FMSUB_D, 3,
+         f64_mulAdd(to_float64(in.a), to_float64(in.b),
+                    to_float64(in.c ^ sign_d))),
+      FP(FNMSUB_D, 3,
+         f64_mulAdd(to_float64(in.a ^ sign_d), to_float64(in.b),
+                    to_float64(in.c))),
+      FP(FNMADD_D, 3,
+         f64_mulAdd(to_float64(in.a ^ sign_d), to_float64(in.b),
+                    to_float64(in.c ^ sign_d))),
+      FP(FCVT_W_D, 1, rounded_integer<int32_t>(f64_to_i32, to_float64(in.a))),
+      FP(FCVT_WU_D, 1, rounded_integer<int32_t>(f64_to_ui32, to_float64(in.a))),
+      FP(FCVT_L_D, 1, rounded_integer<int64_t>(f64_to_i64, to_float64(in.a))),
+      FP(FCVT_LU_D, 1,
+         rounded_integer<uint64_t>(f64_to_ui64, to_float64(in.a))),
+      FP(FCVT_D_W, 1, i32_to_f64(static_cast<int32_t>(in.a))),
+      FP(FCVT_D_WU, 1, ui32_to_f64(static_cast<uint32_t>(in.a))),
+      FP(FCVT_D_L, 1, i64_to_f64(static_cast<int64_t>(in.a))),
+      FP(FCVT_D_LU, 1, ui64_to_f64(in.a)),
+      FP(FCVT_S_D, 1, f64_to_f32(to_float64(in.a))),
+      FP(FCVT_D_S, 1, f32_to_f64(to_float32(in.a))),
+  };
+#undef FP
+  return helpers;
+}
