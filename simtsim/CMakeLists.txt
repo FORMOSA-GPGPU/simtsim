@@ -93,6 +93,10 @@ foreach(FILE IN LISTS FILES_EMBEDDED_CU)
 endforeach()
 list(APPEND USCSIM_SOURCES ${EMBEDDED_CU_HEADERS})
 
+if(SIMTSIM_WARP_SIZE EQUAL 4)
+  list(APPEND USCSIM_SOURCES real.cc)
+endif()
+
 if(HOST_HAS_AVX512_SIMD)
   list(APPEND USCSIM_SOURCES core/execute_simd.cc aot/riscv_aot_simd.cc)
 
@@ -215,6 +219,11 @@ set_target_properties(
 add_library(
   aot_softfloat_helper STATIC
   aot/aot_softfloat_helper.cc
+)
+
+target_include_directories(
+  aot_softfloat_helper
+  PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}"
 )
 
 target_link_libraries(
