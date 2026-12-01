@@ -6,7 +6,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <initializer_list>
+#include <latch>
 #include <memory>
+#include <thread>
 
 namespace {
 constexpr uint32_t entry = 0x100, args = 0x200, slot = 0x40;
@@ -23,9 +25,10 @@ void expect(const char *what, uint64_t got, uint64_t wanted) {
 }
 
 struct Kernel {
-  explicit Kernel(decltype(SimtsimRealMemory::validate) validate = nullptr) {
+  explicit Kernel(decltype(SimtsimRealMemory::validate) validate = nullptr,
+                  void *user = nullptr) {
     SimtsimRealMemory memory{reinterpret_cast<uint8_t *>(image.data()),
-                             sizeof(image), validate, nullptr};
+                             sizeof(image), validate, user};
     SimtsimRealResources resources{slot, 128, 0, 0, 0, 0};
     device.reset(simtsim_create_loaded_device(&memory, &resources));
     expect("create device", device != nullptr, true);
@@ -67,6 +70,42 @@ void test_code_lifetime() {
   k.image[target / 4] = 0x05f00113;  // addi x2, zero, 95
   expect("reloaded launch", k.launch(), SIMTSIM_RUN_OK);
   expect("fresh code at same address", k.image[args / 4 + 1], 95);
+}
+
+void test_request_stop() {
+  Kernel idle;
+  idle.upload(entry, {ecall});
+  simtsim_request_stop(idle.device.get());
+  expect("stop before first launch", idle.launch(), SIMTSIM_RUN_ENGINE_ERROR);
+  expect("no translation after stop", idle.stats.translated_blocks, 0);
+
+  struct Progress {
+    unsigned loads = 0;
+    std::latch cached{1};
+  } progress;
+  Kernel k(
+      [](void *user, uint64_t, uint32_t, SimtsimRealAccess access) -> int {
+        auto &p = *static_cast<Progress *>(user);
+        // Four lanes load once per iteration. The fifth load proves a cache
+        // hit.
+        if (access == SIMTSIM_REAL_LOAD && ++p.loads == 5)
+          p.cached.count_down();
+        return 1;
+      },
+      &progress);
+  k.upload(entry, {0x00002103, 0xffdff06f});  // loop: lw x2, 0(x0); j loop
+  std::thread worker([&] {
+    expect("stop running kernel", k.launch(), SIMTSIM_RUN_ENGINE_ERROR);
+  });
+  progress.cached.wait();
+  simtsim_request_stop(k.device.get());
+  worker.join();
+  expect("one cached loop", k.stats.translated_blocks, 1);
+  expect("loop executed repeatedly", k.stats.native_block_calls >= 2, true);
+  expect("no guest trap", k.trap.mcause | k.trap.mepc | k.trap.mtval, 0);
+  simtsim_request_stop(k.device.get());
+  expect("stop persists", k.launch(), SIMTSIM_RUN_ENGINE_ERROR);
+  expect("no blocks called after stop", k.stats.native_block_calls, 0);
 }
 
 void test_partial_warp_trap() {
@@ -139,6 +178,7 @@ void test_arithmetic_edges() {
 
 int main() {
   test_code_lifetime();
+  test_request_stop();
   test_partial_warp_trap();
   test_trap_then_engine_error();
   test_device_clock();

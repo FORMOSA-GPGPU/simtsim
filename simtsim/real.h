@@ -65,7 +65,7 @@ typedef enum {
 SimtsimLoadedDevice *simtsim_create_loaded_device(
     const SimtsimRealMemory *memory, const SimtsimRealResources *resources);
 
-/* Synchronous. Use one caller at a time per device. Keep code and permissions
+/* Synchronous. Use one launch at a time per device. Keep code and permissions
  * stable during the launch. Groups run z first and share a fresh code cache.
  * args_addr points directly to the guest arguments. The optional outputs are
  * cleared on entry. A guest trap ends its group and later groups still run.
@@ -74,6 +74,13 @@ SimtsimRunResult simtsim_launch_loaded_kernel(SimtsimLoadedDevice *device,
                                               const SimtsimKernelLaunch *launch,
                                               SimtsimTrap *first_trap,
                                               SimtsimRealStats *stats);
+/* Request a permanent stop for teardown. May be called repeatedly and
+ * concurrently with a launch. A launch that observes the request returns
+ * SIMTSIM_RUN_ENGINE_ERROR, preserving any earlier guest trap. Later launches
+ * return that error immediately. Execution checks at native block boundaries;
+ * an in-progress translation or block may finish first. */
+void simtsim_request_stop(SimtsimLoadedDevice *device);
+/* Wait for all calls on the device to return before destroying it. */
 void simtsim_destroy_loaded_device(SimtsimLoadedDevice *device);
 
 #ifdef __cplusplus

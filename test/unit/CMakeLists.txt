@@ -9,9 +9,12 @@ function(add_standalone_unit_test name source library)
 endfunction()
 
 if(SIMTSIM_REAL_ONLY)
+  find_package(Threads REQUIRED)
   add_standalone_unit_test(real_test real_test.cc simtsim::real)
+  target_link_libraries(real_test PRIVATE Threads::Threads)
   target_compile_features(real_test PRIVATE cxx_std_20)
   add_test(NAME real COMMAND real_test)
+  set_tests_properties(real PROPERTIES TIMEOUT 60)
   return()
 endif()
 

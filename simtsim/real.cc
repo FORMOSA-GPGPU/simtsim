@@ -1,6 +1,7 @@
 #include "real.h"
 
 #include <algorithm>
+#include <atomic>
 #include <bit>
 #include <chrono>
 #include <cstddef>
@@ -23,6 +24,7 @@ struct SimtsimLoadedDevice {
   SimtsimRealMemory memory;
   SimtsimRealResources resources;
   uint64_t cycle = 0;
+  std::atomic<bool> stop_requested{false};
 };
 
 namespace {
@@ -86,7 +88,7 @@ int select_lanes(Warp &warp) {
 
 struct Dispatch : SimtsimRealMemory {
   Dispatch(SimtsimLoadedDevice &device, SimtsimRealStats &stats)
-      : SimtsimRealMemory(device.memory), cycle(device.cycle), stats(stats) {
+      : SimtsimRealMemory(device.memory), device(device), stats(stats) {
     llvm::InitializeNativeTarget();
     llvm::InitializeNativeTargetAsmPrinter();
     llvm::InitializeNativeTargetAsmParser();
@@ -139,7 +141,7 @@ struct Dispatch : SimtsimRealMemory {
     return word;
   }
 
-  const NativeBlock &compile(uint64_t pc, uint32_t first_word) {
+  auto compile(uint64_t pc, uint32_t first_word) {
     const auto start = std::chrono::steady_clock::now();
     AOTBuilder builder;
     bool warp_barrier = false;
@@ -160,7 +162,7 @@ struct Dispatch : SimtsimRealMemory {
             std::chrono::steady_clock::now() - start)
             .count();
     stats.translated_blocks++;
-    return result.first->second;
+    return result.first;
   }
 
   int run(uint64_t pc, uint64_t wginfo, uint32_t threads,
@@ -200,20 +202,23 @@ struct Dispatch : SimtsimRealMemory {
         progressed = true;
         uint64_t entry = w.pc(lane);
         auto it = cache.find(entry);
-        if (it == cache.end() &&
-            ((entry & 3) ||
-             !valid_access(*this, entry, 4, SIMTSIM_REAL_FETCH))) {
-          trap = {entry & 3 ? INSTRUCTION_ADDRESS_MISALIGNED
-                            : INSTRUCTION_ACCESS_FAULT,
-                  entry, entry};
-          return 1;
+        if (it == cache.end()) {
+          if (device.stop_requested.load(std::memory_order_relaxed)) return -1;
+          if ((entry & 3) ||
+              !valid_access(*this, entry, 4, SIMTSIM_REAL_FETCH)) {
+            trap = {entry & 3 ? INSTRUCTION_ADDRESS_MISALIGNED
+                              : INSTRUCTION_ACCESS_FAULT,
+                    entry, entry};
+            return 1;
+          }
+          it = compile(entry, instruction(entry));
         }
-        const auto &block =
-            it == cache.end() ? compile(entry, instruction(entry)) : it->second;
-        w.resume_issue_clock(cycle);
+        if (device.stop_requested.load(std::memory_order_relaxed)) return -1;
+        const auto &block = it->second;
+        w.resume_issue_clock(device.cycle);
         auto result = block.execute(&w);
         stats.native_block_calls++;
-        cycle = w.minstret();
+        device.cycle = w.minstret();
         if (result.res == ExecResult::State::EXCEPTIONED &&
             w.mcause() != ECALL_FROM_M) {
           trap = {w.mcause(), w.mepc(), w.mtval()};
@@ -234,7 +239,7 @@ struct Dispatch : SimtsimRealMemory {
     }
   }
 
-  uint64_t &cycle;
+  SimtsimLoadedDevice &device;
   std::unique_ptr<llvm::TargetMachine> target;
   std::unique_ptr<llvm::orc::LLJIT> jit;
   std::unordered_map<uint64_t, NativeBlock> cache;
@@ -260,6 +265,10 @@ SimtsimLoadedDevice *simtsim_create_loaded_device(
   return new (std::nothrow) SimtsimLoadedDevice{*memory, *resources};
 }
 
+void simtsim_request_stop(SimtsimLoadedDevice *device) {
+  if (device) device->stop_requested.store(true, std::memory_order_relaxed);
+}
+
 void simtsim_destroy_loaded_device(SimtsimLoadedDevice *device) {
   delete device;
 }
@@ -270,7 +279,9 @@ SimtsimRunResult simtsim_launch_loaded_kernel(SimtsimLoadedDevice *device,
                                               SimtsimRealStats *stats) {
   if (first_trap) *first_trap = {};
   if (stats) *stats = {};
-  if (!device || !launch) return SIMTSIM_RUN_ENGINE_ERROR;
+  if (!device || !launch ||
+      device->stop_requested.load(std::memory_order_relaxed))
+    return SIMTSIM_RUN_ENGINE_ERROR;
   const auto &resources = device->resources;
   if (!launch->work_dim || launch->work_dim > 3 ||
       launch->local_mem_bytes > resources.local_mem_size)
