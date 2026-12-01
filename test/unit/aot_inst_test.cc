@@ -668,6 +668,17 @@ struct LLVMInit {
   }
 };
 
+TEST_CASE("AOT resolves a branch between relocated sections", "[aot]") {
+  const uint32_t jump = 0x0000106f;  // jal x0, +0x1000
+  const uint32_t exit = 0x73;
+  AOTBuilder builder;
+  builder.translate({{0x1000, 4, reinterpret_cast<const char *>(&jump)},
+                     {0x2000, 4, reinterpret_cast<const char *>(&exit)}});
+  builder.finalize();
+  REQUIRE(builder.get_aot_cache().contains(0x1000));
+  REQUIRE(builder.get_aot_cache().contains(0x2000));
+}
+
 TEST_CASE("AOT instruction translation", "[aot][instructions]") {
   static LLVMInit llvm_init;
   auto jit = llvm::cantFail(llvm::orc::LLJITBuilder().create());

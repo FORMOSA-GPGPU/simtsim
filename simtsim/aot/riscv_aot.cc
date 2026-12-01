@@ -4296,7 +4296,7 @@ void AOTBuilder::compile_block(const ExecSection &sec, uint64_t offset) {
   func_cache_[sec.addr + offset] = func;
 
   while (offset < sec.size) {
-    uint32_t pc = sec.addr + offset;
+    uint64_t pc = sec.addr + offset;
     uint32_t word = *reinterpret_cast<const uint32_t *>(&sec.data[offset]);
     decode(&inst, word);
     switch (is_terminate(inst.type())) {
@@ -4330,22 +4330,27 @@ void AOTBuilder::compile_block(const ExecSection &sec, uint64_t offset) {
 }
 
 void AOTBuilder::translate(const std::vector<ExecSection> &sections) {
-  for (const auto &sec : sections) {
-    block_queue_.push(sec.addr);
-    while (!block_queue_.empty()) {
-      uint64_t pc = block_queue_.front();
-      block_queue_.pop();
-      if (func_cache_.count(pc)) {
-        continue;
-      }
-      compile_block(sec, pc);
-    }
+  for (const auto &sec : sections) block_queue_.push(sec.addr);
+  while (!block_queue_.empty()) {
+    const auto pc = block_queue_.front();
+    block_queue_.pop();
+    if (func_cache_.count(pc)) continue;
+    const auto sec = std::ranges::find_if(sections, [pc](const ExecSection &s) {
+      return pc >= s.addr && s.size >= 4 && pc - s.addr <= s.size - 4;
+    });
+    if (sec == sections.end()) continue;
+    compile_block(*sec, pc - sec->addr);
   }
 
   for (const auto &[pc, BB, warp] : unlinked_BB_) {
     auto func_it = func_cache_.find(pc);
-    assert(func_it != func_cache_.end());
-    build_block_call(BB, func_it->second, warp);
+    if (func_it != func_cache_.end()) {
+      build_block_call(BB, func_it->second, warp);
+    } else {
+      builder_->SetInsertPoint(BB);
+      builder_->CreateRet(build_ret_exec_result(
+          BB->getParent(), ExecResult::State::DIVERGED, i64_0));
+    }
   }
 
   verify_module();
