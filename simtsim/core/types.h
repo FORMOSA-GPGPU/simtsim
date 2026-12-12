@@ -49,6 +49,7 @@ typedef struct {
   uint64_t printf_buffer;
   uint64_t printf_buffer_position;
   uint32_t printf_buffer_capacity;
+  uint32_t reserved0;
 } WGInfo;
 
 /* Device side mirror of TraceStats. Every guest warp owns a private column of

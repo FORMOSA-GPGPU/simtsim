@@ -13,7 +13,7 @@
 #include <vector>
 
 #include "core/trace.h"
-#include "core/types.h"
+#include "core/wginfo.h"
 #include "gfx/types.h"
 #ifdef SIMTSIM_CUDA
 #include "core/uscsim_cu.h"
@@ -100,74 +100,34 @@ void SimDevice::validate_config(const SimDeviceConfig &cfg) {
 #endif
 }
 
-unsigned int SimDevice::calc_block_id(unsigned int x, unsigned int y,
-                                      unsigned int z, unsigned int num_x,
-                                      unsigned int num_y) {
-  return z * num_x * num_y + y * num_x + x;
+WGInfo SimDevice::kernel_info(Dim3 global, Dim3 local,
+                              uint64_t trampoline) const {
+  if (!local.x || !local.y || !local.z) return {};
+  return {.dim = global.z > 1   ? 3u
+                 : global.y > 1 ? 2u
+                                : 1u,
+          .local_size = {local.x, local.y, local.z},
+          .num_groups = {global.x / local.x, global.y / local.y,
+                         global.z / local.z},
+          .num_threads = local.x * local.y * local.z,
+          .trampoline = trampoline,
+          .kargs = arg_ptr,
+          .stack_base = stack_base,
+          .stack_size = static_cast<uint32_t>(stack_size),
+          .local_mem_base = local_mem_base,
+          .local_mem_size = local_mem_size};
 }
 
-bool SimDevice::update_id(unsigned int &x, unsigned int &y, unsigned int &z,
-                          unsigned int num_x, unsigned int num_y,
-                          unsigned int num_z) {
-  x++;
-  if (x < num_x) {
-    return true;
-  }
-  x = 0;
-  y++;
-  if (y < num_y) {
-    return true;
-  }
-  y = 0;
-  z++;
-  if (z < num_z) {
-    return true;
-  }
-  return false;
-}
-
-int SimDevice::launch_batch_workgroup(int usc_id, int num_wg, Program *k,
-                                      uint64_t trampoline, Dim3 start_id,
-                                      Dim3 wg_dim, Dim3 kernel_dim,
-                                      TraceStats *stats) {
-  auto *usc = &usc_arr_[usc_id];
-  unsigned int x = start_id.x;
-  unsigned int y = start_id.y;
-  unsigned int z = start_id.z;
-  uint64_t batch_info_ptr = info_ptr + usc_id * sizeof(WGInfo);
-  for (int i = 0; i < num_wg; i++) {
-    WGInfo w;
-    w.wg_id[0] = x;
-    w.wg_id[1] = y;
-    w.wg_id[2] = z;
-    w.local_size[0] = wg_dim.x;
-    w.local_size[1] = wg_dim.y;
-    w.local_size[2] = wg_dim.z;
-    w.num_groups[0] = kernel_dim.x;
-    w.num_groups[1] = kernel_dim.y;
-    w.num_groups[2] = kernel_dim.z;
-    w.global_offset[0] = 0;
-    w.global_offset[1] = 0;
-    w.global_offset[2] = 0;
-    w.kargs = this->arg_ptr;
-    w.num_threads = wg_dim.x * wg_dim.y * wg_dim.z;
-    w.trampoline = trampoline;
-    w.stack_base = stack_base + usc_id * stack_size * w.num_threads;
-    w.stack_size = stack_size;
-    /* TODO: set w local_mem_base and size */
-    w.local_mem_base =
-        local_mem_base +
-        calc_block_id(x, y, z, kernel_dim.x, kernel_dim.y) * local_mem_size;
-    w.local_mem_size = local_mem_size;
-
-    write_mem(batch_info_ptr, sizeof(WGInfo), reinterpret_cast<uint8_t *>(&w));
-
-    usc->launch_workgroup(k->get_entry(), batch_info_ptr, w.num_threads, stats);
-    if (!update_id(x, y, z, kernel_dim.x, kernel_dim.y, kernel_dim.z)) {
-      break;
-    }
-  }
-  return 0;
+int SimDevice::execute_kernel(USCSim &usc, uint64_t entry, uint64_t slot,
+                              WGInfo info, TraceStats &stats, uint64_t limit) {
+  return execute_loaded_kernel(
+      entry, slot, mem_.get(), mem_size_, info, info.local_mem_size,
+      GroupOrder::XFirst,
+      [&](auto pc, auto addr, auto threads) {
+        usc.launch_workgroup(pc, addr, threads, &stats);
+        return 0;
+      },
+      limit);
 }
 
 int SimDevice::load_elf(Program *k) {
@@ -269,6 +229,9 @@ int SimDevice::launch_kernel(Program *k, const std::string &kernel_name,
   if (load_elf(k) < 0) {
     return -1;
   }
+  const auto entry = k->get_entry();
+  const auto info =
+      kernel_info(global_size, local_size, k->find_sym_addr(kernel_name));
   auto *usc = static_cast<USCSim *>(usc_.get());
   usc->reset_inst_count();
   if (config_.sremap && stack_size > 0) {
@@ -282,40 +245,9 @@ int SimDevice::launch_kernel(Program *k, const std::string &kernel_name,
     remapper.init();
     usc->set_stack_remapper(remapper);
   }
-  uint64_t trampoline = k->find_sym_addr(kernel_name);
-  unsigned int num_x = global_size.x / local_size.x;
-  unsigned int num_y = global_size.y / local_size.y;
-  unsigned int num_z = global_size.z / local_size.z;
-  unsigned int x = 0, y = 0, z = 0;
-  TraceStats agg = {};
+  TraceStats agg{};
   auto start = std::chrono::high_resolution_clock::now();
-  do {
-    WGInfo w;
-    w.wg_id[0] = x;
-    w.wg_id[1] = y;
-    w.wg_id[2] = z;
-    w.local_size[0] = local_size.x;
-    w.local_size[1] = local_size.y;
-    w.local_size[2] = local_size.z;
-    w.num_groups[0] = num_x;
-    w.num_groups[1] = num_y;
-    w.num_groups[2] = num_z;
-    w.global_offset[0] = 0;
-    w.global_offset[1] = 0;
-    w.global_offset[2] = 0;
-    w.kargs = arg_ptr;
-    w.num_threads = local_size.x * local_size.y * local_size.z;
-    w.trampoline = trampoline;
-    w.stack_base = stack_base;
-    w.stack_size = stack_size;
-    w.local_mem_base =
-        local_mem_base + calc_block_id(x, y, z, num_x, num_y) * local_mem_size;
-    w.local_mem_size = local_mem_size;
-
-    write_mem(info_ptr, sizeof(WGInfo), reinterpret_cast<uint8_t *>(&w));
-
-    usc_->launch_workgroup(k->get_entry(), info_ptr, w.num_threads, &agg);
-  } while (update_id(x, y, z, num_x, num_y, num_z));
+  int rc = execute_kernel(*usc, entry, info_ptr, info, agg);
   auto end = std::chrono::high_resolution_clock::now();
   auto duration =
       std::chrono::duration_cast<std::chrono::nanoseconds>(end - start);
@@ -332,7 +264,7 @@ int SimDevice::launch_kernel(Program *k, const std::string &kernel_name,
     fmt::print("mem_lane_count:{}\n", agg.mem_lane_count_);
     fmt::print("mem_cacheline_count:{}\n", agg.mem_cacheline_count_);
   }
-  return 0;
+  return rc;
 }
 
 int SimDevice::launch_kernel_mt(Program *k, const std::string &kernel_name,
@@ -340,7 +272,9 @@ int SimDevice::launch_kernel_mt(Program *k, const std::string &kernel_name,
   if (load_elf(k) < 0) {
     return -1;
   }
-  uint64_t trampoline = k->find_sym_addr(kernel_name);
+  const auto entry = k->get_entry();
+  const auto info =
+      kernel_info(global_size, local_size, k->find_sym_addr(kernel_name));
   if (config_.sremap && stack_size > 0) {
     uint64_t wg_threads = local_size.x * local_size.y * local_size.z;
     for (std::size_t i = 0; i < usc_arr_.size(); i++) {
@@ -355,34 +289,32 @@ int SimDevice::launch_kernel_mt(Program *k, const std::string &kernel_name,
       usc_arr_[i].set_stack_remapper(remapper);
     }
   }
-  unsigned int num_batch = thread_pool_->get_thread_count();
-  unsigned int num_x = global_size.x / local_size.x;
-  unsigned int num_y = global_size.y / local_size.y;
-  unsigned int num_z = global_size.z / local_size.z;
-
-  int num_wg = num_x * num_y * num_z;
-  int num_wg_per_batch = (num_wg + num_batch - 1) / num_batch;
-  int num_valid_batch = (num_wg + num_wg_per_batch - 1) / num_wg_per_batch;
-  Dim3 start_id = {0, 0, 0};
-  Dim3 wg_dim = {local_size.x, local_size.y, local_size.z};
-  Dim3 kernel_dim = {num_x, num_y, num_z};
+  const auto &groups = info.num_groups;
+  uint64_t count = uint64_t{groups[0]} * groups[1];
+  if (!count || !groups[2] || count > UINT64_MAX / groups[2]) return -1;
+  count *= groups[2];
+  const auto batch_size = 1 + (count - 1) / usc_arr_.size();
+  const auto num_valid_batch = 1 + (count - 1) / batch_size;
   auto start = std::chrono::high_resolution_clock::now();
   std::vector<TraceStats> batch_stats(num_valid_batch);
   std::vector<std::future<int>> wg_batch_futures(num_valid_batch);
-  for (int i = 0; i < num_valid_batch; i++) {
-    wg_batch_futures[i] = thread_pool_->submit_task([=, this, &batch_stats]() {
-      return launch_batch_workgroup(i, num_wg_per_batch, k, trampoline,
-                                    start_id, wg_dim, kernel_dim,
-                                    &batch_stats[i]);
+  for (size_t i = 0; i < num_valid_batch; i++) {
+    wg_batch_futures[i] = thread_pool_->submit_task([&, i] {
+      uint64_t first = i * batch_size;
+      WGInfo batch = info;
+      batch.wg_id[0] = first % groups[0];
+      batch.wg_id[1] = first / groups[0] % groups[1];
+      batch.wg_id[2] = first / groups[0] / groups[1];
+      batch.stack_base += i * stack_size * info.num_threads;
+      batch.local_mem_base += first * local_mem_size;
+      return execute_kernel(usc_arr_[i], entry, info_ptr + i * sizeof(WGInfo),
+                            batch, batch_stats[i], batch_size);
     });
-    for (int j = 0; j < num_wg_per_batch; j++) {
-      update_id(start_id.x, start_id.y, start_id.z, kernel_dim.x, kernel_dim.y,
-                kernel_dim.z);
-    }
   }
 
-  for (int i = 0; i < num_valid_batch; i++) {
-    wg_batch_futures[i].get();
+  int rc = 0;
+  for (auto &future : wg_batch_futures) {
+    if (future.get() < 0) rc = -1;
   }
   auto end = std::chrono::high_resolution_clock::now();
   auto duration =
@@ -411,7 +343,7 @@ int SimDevice::launch_kernel_mt(Program *k, const std::string &kernel_name,
     fmt::print("mem_lane_count:{}\n", agg.mem_lane_count_);
     fmt::print("mem_cacheline_count:{}\n", agg.mem_cacheline_count_);
   }
-  return 0;
+  return rc;
 }
 
 #ifdef SIMTSIM_CUDA

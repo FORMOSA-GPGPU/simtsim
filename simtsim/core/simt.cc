@@ -49,6 +49,7 @@ Warp::Warp(USCSimBase *parent)
       tex_if_(nullptr),
       parent_core_(parent) {
   mhartid_.fill(0);
+  fcsr_.fill(0);
   pc_.fill(0);
   amask_.fill(0);
   bmask_.fill(0);
