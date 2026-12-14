@@ -182,10 +182,7 @@ void USCSimCU::cuda_sim_aot(Dim3 grid_dim, Dim3 block_dim, uint64_t pc,
   auto it = kernel_cache_.find(aot_ptx_);
   if (it == kernel_cache_.end()) {
     auto t0 = std::chrono::high_resolution_clock::now();
-    it = kernel_cache_
-             .emplace(aot_ptx_,
-                      std::make_unique<NVPTXCompiler>(aot_ptx_, maxreg_))
-             .first;
+    it = kernel_cache_.try_emplace(aot_ptx_, aot_ptx_, maxreg_).first;
     auto t1 = std::chrono::high_resolution_clock::now();
     if (bench_) {
       fmt::print("translation_time_codegen:{}\n",
@@ -193,7 +190,7 @@ void USCSimCU::cuda_sim_aot(Dim3 grid_dim, Dim3 block_dim, uint64_t pc,
                      .count());
     }
   }
-  NVPTXCompiler &aot_kernel = *it->second;
+  NVPTXCompiler &aot_kernel = it->second;
   size_t num_blocks = grid_dim.x * grid_dim.y * grid_dim.z;
   uint32_t num_threads = block_dim.x * block_dim.y * block_dim.z;
 
@@ -677,23 +674,11 @@ NVPTXCompiler::NVPTXCompiler(const std::string &aot_ptx, int maxreg, bool gfx,
   }
   CHECK_CU(cuLinkCreate(static_cast<unsigned>(jit_opts.size()), jit_opts.data(),
                         jit_opt_vals.data(), &link_state));
-  std::string driver_ptx_name = std::string(driver_name) + ".ptx";
-  CHECK_CU(cuLinkAddData(
-      link_state, CU_JIT_INPUT_PTX, (void *)nvrtc_ptx_str.c_str(),
-      nvrtc_ptx_str.size() + 1, driver_ptx_name.c_str(), 0, nullptr, nullptr));
-  CHECK_CU(cuLinkAddData(link_state, CU_JIT_INPUT_PTX, (void *)aot_ptx.c_str(),
-                         aot_ptx.size() + 1, "aot_ptx.ptx", 0, nullptr,
-                         nullptr));
-  void *cubin_out;
-  size_t cubin_size;
-  CHECK_CU(cuLinkComplete(link_state, &cubin_out, &cubin_size));
-
-  /* Compute exposes one "aot_sim" entry; gfx entries are fetched via
-     get_function. */
-  CHECK_CU(cuModuleLoadData(&module_, cubin_out));
-  CHECK_CU(cuLinkDestroy(link_state));
-  if (!gfx) {
-    CHECK_CU(cuModuleGetFunction(&kernel_, module_, "aot_sim"));
+  try {
+    link(link_state, nvrtc_ptx_str, aot_ptx, gfx);
+  } catch (...) {
+    if (owns_context_) cuCtxDestroy(context_);
+    throw;
   }
 }
 
@@ -710,15 +695,6 @@ void NVPTXCompiler::set_trace_stats(CUdeviceptr stats, uint32_t num_slots) {
   CHECK_CU(cuMemcpyHtoD(trace_slots_sym_, &num_slots, sizeof(num_slots)));
 }
 #endif
-
-NVPTXCompiler::~NVPTXCompiler() {
-  CHECK_CU(cuModuleUnload(module_));
-  if (owns_context_) {
-    CHECK_CU(cuCtxDestroy(context_));
-  }
-}
-
-CUfunction &NVPTXCompiler::get_kernel() { return kernel_; }
 
 CUfunction NVPTXCompiler::get_function(const char *name) {
   auto it = fn_cache_.find(name);

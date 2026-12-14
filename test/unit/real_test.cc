@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <initializer_list>
 #include <latch>
 #include <memory>
@@ -50,6 +51,55 @@ struct Kernel {
   std::unique_ptr<SimtsimLoadedDevice, decltype(&simtsim_destroy_loaded_device)>
       device{nullptr, simtsim_destroy_loaded_device};
 };
+
+void test_mapped_device() {
+  constexpr uint32_t size = 0x400 + 128 * 128;
+  constexpr SimtsimRealRegion region{entry, size - entry};
+  SimtsimRealResources resources{0x400, size - 0x400, 0, 0, 0, 0};
+  uint8_t *memory = nullptr;
+  auto *device =
+      simtsim_create_mapped_device(&memory, size, &resources, &region, 1);
+  expect("create mapped device", device != nullptr, true);
+  // Each lane atomically adds its group ID to args, across two batches.
+  uint32_t sum = 0;
+  std::memcpy(memory + args, &sum, sizeof(sum));
+  uint32_t code[] = {info, 0x0040a103, kargs, 0x0020a02f, ecall};
+  std::memcpy(memory + entry, code, sizeof(code));
+  SimtsimKernelLaunch grid{.entry_pc = entry,
+                           .work_dim = 1,
+                           .num_groups = {131, 1, 1},
+                           .local_size = {4, 1, 1},
+                           .args_addr = args};
+  SimtsimTrap trap{};
+  auto launch = [&] {
+    return simtsim_launch_loaded_kernel(device, &grid, &trap, nullptr);
+  };
+  expect("mapped launch", launch(), SIMTSIM_RUN_OK);
+  std::memcpy(&sum, memory + args, sizeof(sum));
+  expect("group IDs across slot reuse", sum, 4 * 130 * 131 / 2);
+  grid.num_groups[0] = 1;
+  grid.args_addr = 0;
+  expect("denied write", launch(), SIMTSIM_RUN_GUEST_TRAP);
+  expect("store access fault", trap.mcause, 7);
+  // Call a clock reader through AUIPC/JALR. Its entry has no direct branch.
+  uint32_t call[] = {0x00000097, 0x00c080e7, ecall, 0xc0002173, 0x00008067};
+  std::memcpy(memory + entry, call, sizeof(call));
+  expect("PC-relative call to rdcycle", launch(), SIMTSIM_RUN_OK);
+  // RV64 SLLI permits shamt[5] but reserves bit 26.
+  uint32_t shift[] = {0x02001093, ecall};
+  std::memcpy(memory + entry, shift, sizeof(shift));
+  expect("slli by 32", launch(), SIMTSIM_RUN_OK);
+  shift[0] = 0x04001093;
+  std::memcpy(memory + entry, shift, sizeof(shift));
+  expect("reserved slli", launch(), SIMTSIM_RUN_GUEST_TRAP);
+  expect("reserved slli cause", trap.mcause, 2);
+  expect("reserved slli pc", trap.mepc, entry);
+  expect("reserved slli encoding", trap.mtval, shift[0]);
+  std::memset(memory + entry, 0xff, sizeof(uint32_t));
+  expect("unsupported opcode", launch(), SIMTSIM_RUN_GUEST_TRAP);
+  expect("illegal instruction", trap.mcause, 2);
+  simtsim_destroy_loaded_device(device);
+}
 
 void test_code_lifetime() {
   Kernel k;
@@ -177,6 +227,7 @@ void test_arithmetic_edges() {
 }  // namespace
 
 int main() {
+  test_mapped_device();
   test_code_lifetime();
   test_request_stop();
   test_partial_warp_trap();

@@ -10,6 +10,7 @@
 
 #include "cuda/thread_context.h"
 #include "if_mem.h"
+#include "nvptx_compiler.h"
 #include "simt.h"
 #include "types.h"
 
@@ -21,33 +22,6 @@ class CUDATimer {
  private:
   cudaEvent_t start, stop;
   bool bench_;
-};
-
-class NVPTXCompiler {
- public:
-  /* gfx selects the aot_gfx.cu driver over aot_sim.cu; a non-null shared_ctx is
-     reused instead of creating a context, letting graphics shaders share one.
-   */
-  NVPTXCompiler(const std::string &aot_ptx, int maxreg, bool gfx = false,
-                CUcontext shared_ctx = nullptr);
-  ~NVPTXCompiler();
-  CUfunction &get_kernel();
-  CUfunction get_function(const char *name);
-#ifdef SIMTSIM_TRACE
-  /* Point the module's g_trace_stats at the per-launch counter buffer */
-  void set_trace_stats(CUdeviceptr stats, uint32_t num_slots);
-#endif
-
- private:
-#ifdef SIMTSIM_TRACE
-  CUdeviceptr trace_stats_sym_ = 0;
-  CUdeviceptr trace_slots_sym_ = 0;
-#endif
-  CUcontext context_;
-  bool owns_context_;
-  CUmodule module_;
-  CUfunction kernel_ = nullptr;
-  std::unordered_map<std::string, CUfunction> fn_cache_;
 };
 
 class USCSimCU : public USCSimBase {
@@ -188,7 +162,7 @@ class USCSimCU : public USCSimBase {
   void collect_trace_stats(size_t num_slots);
 #endif
   std::string aot_ptx_;
-  std::unordered_map<std::string, std::unique_ptr<NVPTXCompiler>> kernel_cache_;
+  NVPTXCompiler::Cache kernel_cache_;
   /* Graphics-shader AOT modules, keyed by shader PTX, sharing one CUDA context
      with the fixed-function kernels. */
   std::unordered_map<std::string, std::unique_ptr<NVPTXCompiler>>

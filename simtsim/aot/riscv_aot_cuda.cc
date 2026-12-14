@@ -2,7 +2,9 @@
 
 #include <bit>
 #include <cstddef>
+#include <cstring>
 #include <memory>
+#include <stdexcept>
 
 #include "decode.h"
 #include "fmt/core.h"
@@ -448,6 +450,21 @@ void AOTCUDABuilder::build_trace_mem(llvm::Value *addr) {
 }
 #endif
 
+llvm::Value *AOTCUDABuilder::build_memory_ptr(llvm::Value *addr,
+                                              llvm::Type *type, bool store) {
+  if (loaded_) {
+    auto check = module_->getOrInsertFunction("checked_address", i64, i64, i64,
+                                              i64, i32, i32);
+    addr = builder_->CreateCall(
+        check, {mem_base_ssa_, addr, build_pc_read(),
+                builder_->getInt32(type->getScalarSizeInBits() / 8),
+                builder_->getInt32(store)});
+  } else {
+    addr = builder_->CreateAdd(addr, mem_base_ssa_);
+  }
+  return builder_->CreateIntToPtr(addr, ptrt);
+}
+
 void AOTCUDABuilder::build_load(llvm::Function *func, const RVInstr &instr,
                                 llvm::Type *type, bool sext) {
   llvm::Value *rs1 = build_gpr_read(instr.rs1());
@@ -461,9 +478,7 @@ void AOTCUDABuilder::build_load(llvm::Function *func, const RVInstr &instr,
 #ifdef SIMTSIM_TRACE
     build_trace_mem(addr);
 #endif
-    llvm::Value *mem_base = build_mem_base_read();
-    addr = builder_->CreateAdd(addr, mem_base);
-    ptr = builder_->CreateIntToPtr(addr, ptrt);
+    ptr = build_memory_ptr(addr, type, false);
   }
   llvm::Value *res = builder_->CreateLoad(type, ptr);
   res = sext ? builder_->CreateSExt(res, i64) : builder_->CreateZExt(res, i64);
@@ -484,9 +499,7 @@ void AOTCUDABuilder::build_store(llvm::Function *func, const RVInstr &instr,
 #ifdef SIMTSIM_TRACE
     build_trace_mem(addr);
 #endif
-    llvm::Value *mem_base = build_mem_base_read();
-    addr = builder_->CreateAdd(addr, mem_base);
-    ptr = builder_->CreateIntToPtr(addr, ptrt);
+    ptr = build_memory_ptr(addr, type, true);
   }
   llvm::Value *val = builder_->CreateTrunc(build_gpr_read(instr.rs2()), type);
   builder_->CreateStore(val, ptr);
@@ -1726,6 +1739,7 @@ void AOTCUDABuilder::build_dispatch_end(
 
   /* Optionally print error message */
   builder_->SetInsertPoint(errBB);
+  if (loaded_) build_trap(INSTRUCTION_ACCESS_FAULT, build_pc_read());
   builder_->CreateRetVoid();
 
   builder_->SetInsertPoint(entryBB);
@@ -1756,9 +1770,7 @@ void AOTCUDABuilder::build_amo_w(llvm::Function *func, const RVInstr &instr,
                                  llvm::AtomicRMWInst::BinOp op) {
   llvm::Value *rs1 = build_gpr_read(instr.rs1());
   llvm::Value *rs2 = build_gpr_read(instr.rs2());
-  llvm::Value *mem_base = build_mem_base_read();
-  llvm::Value *addr = builder_->CreateAdd(rs1, mem_base);
-  llvm::Value *ptr = builder_->CreateIntToPtr(addr, ptrt);
+  llvm::Value *ptr = build_memory_ptr(rs1, i32, true);
   llvm::Value *rs2_32 = builder_->CreateTrunc(rs2, i32);
   llvm::Value *res_32 =
       builder_->CreateAtomicRMW(op, ptr, rs2_32, llvm::Align(4),
@@ -1772,9 +1784,7 @@ void AOTCUDABuilder::build_amo_d(llvm::Function *func, const RVInstr &instr,
                                  llvm::AtomicRMWInst::BinOp op) {
   llvm::Value *rs1 = build_gpr_read(instr.rs1());
   llvm::Value *rs2 = build_gpr_read(instr.rs2());
-  llvm::Value *mem_base = build_mem_base_read();
-  llvm::Value *addr = builder_->CreateAdd(rs1, mem_base);
-  llvm::Value *ptr = builder_->CreateIntToPtr(addr, ptrt);
+  llvm::Value *ptr = build_memory_ptr(rs1, i64, true);
   llvm::Value *res =
       builder_->CreateAtomicRMW(op, ptr, rs2, llvm::Align(8),
                                 llvm::AtomicOrdering::SequentiallyConsistent);
@@ -2297,7 +2307,7 @@ void AOTCUDABuilder::build_amomaxu_d(llvm::Function *func,
   build_amo_d(func, instr, llvm::AtomicRMWInst::UMax);
 }
 
-void AOTCUDABuilder::build_instr(llvm::Function *func, const RVInstr &inst) {
+bool AOTCUDABuilder::build_instr(llvm::Function *func, const RVInstr &inst) {
   switch (inst.type()) {
     case LUI:
       build_lui(func, inst);
@@ -2720,10 +2730,12 @@ void AOTCUDABuilder::build_instr(llvm::Function *func, const RVInstr &inst) {
       build_gfx_swap(func, inst);
       break;
     default:
+      if (loaded_) return false;
       fmt::print("Unsupported instruction type {}\n",
                  static_cast<int>(inst.type()));
       abort();
   }
+  return true;
 }
 
 void AOTCUDABuilder::build_pc_plus_4() {
@@ -2740,6 +2752,7 @@ void AOTCUDABuilder::verify_module() {
   std::string str;
   llvm::raw_string_ostream os(str);
   if (llvm::verifyModule(*module_, &os)) {
+    if (loaded_) throw std::runtime_error(os.str());
     llvm::errs() << "LLVM module verification failed:\n" << str << "\n";
     module_->print(llvm::errs(), nullptr);
     abort();
@@ -2764,8 +2777,9 @@ std::unique_ptr<llvm::TargetMachine> AOTCUDABuilder::get_target_machine() {
     abort();
   }
   return std::unique_ptr<llvm::TargetMachine>(target->createTargetMachine(
-      "nvptx64-nvidia-cuda", "sm_89", "+ptx80", llvm::TargetOptions(),
-      llvm::Reloc::PIC_, std::nullopt, llvm::CodeGenOptLevel::Aggressive));
+      "nvptx64-nvidia-cuda", loaded_ ? "sm_75" : "sm_89", "+ptx80",
+      llvm::TargetOptions(), llvm::Reloc::PIC_, std::nullopt,
+      llvm::CodeGenOptLevel::Aggressive));
 }
 
 std::unique_ptr<llvm::LLVMContext> AOTCUDABuilder::take_context() {
@@ -2913,10 +2927,54 @@ void AOTCUDABuilder::terminator_jalr(llvm::Function *func, const RVInstr &inst,
   unlinked_BB_.push_back({-1ULL, get_basic_block()});
 }
 
+void AOTCUDABuilder::build_trap(unsigned cause, llvm::Value *value) {
+  auto trap =
+      module_->getOrInsertFunction("guest_trap", voidt, i64, i64, i64, i64);
+  builder_->CreateCall(
+      trap, {mem_base_ssa_, builder_->getInt64(cause), build_pc_read(), value});
+}
+
+// The loaded-kernel wrapper populates work-item CSRs before calling the kernel.
+bool AOTCUDABuilder::build_loaded_csr(uint32_t word) {
+  unsigned id = word >> 20, op = (word >> 12) & 7, rs = (word >> 15) & 31;
+  if (!(op & 3)) return false;
+  if ((id == 0xc00 || id == 0xb00) && (op & 3) != 1 && !rs) {
+    auto timer = module_->getOrInsertFunction(
+        "llvm.nvvm.read.ptx.sreg.globaltimer", i64);
+    build_gpr_write((word >> 7) & 31, builder_->CreateCall(timer));
+    build_pc_plus_4();
+    return true;
+  }
+  auto it = csrs_.find(id);
+  if (it == csrs_.end()) return false;
+  // Writable CSRs are stack slots. Read-only CSRs are SSA values.
+  auto *old = it->second;
+  if (old->getType()->isPointerTy()) {
+    old = builder_->CreateLoad(i64, it->second);
+    auto *val = op & 4 ? builder_->getInt64(rs) : build_gpr_read(rs);
+    if ((op & 3) == 2) val = builder_->CreateOr(old, val);
+    if ((op & 3) == 3) val = builder_->CreateAnd(old, builder_->CreateNot(val));
+    builder_->CreateStore(val, it->second);
+  } else if ((op & 3) == 1 || rs) {
+    return false;
+  }
+  build_gpr_write((word >> 7) & 31, old);
+  build_pc_plus_4();
+  return true;
+}
+
+void AOTCUDABuilder::compile_pending(llvm::Function *func,
+                                     const ExecSection &sec) {
+  while (!block_queue_.empty()) {
+    auto pc = block_queue_.front();
+    block_queue_.pop();
+    if (!block_map_.count(pc)) compile_block(func, sec, pc);
+  }
+}
+
 void AOTCUDABuilder::compile_block(llvm::Function *func, const ExecSection &sec,
                                    uint64_t offset) {
-  uint32_t start_check = *reinterpret_cast<const uint32_t *>(&sec.data[offset]);
-  if (start_check == 0) {
+  if (!loaded_ && !*reinterpret_cast<const uint32_t *>(&sec.data[offset])) {
     return;
   }
 
@@ -2926,10 +2984,77 @@ void AOTCUDABuilder::compile_block(llvm::Function *func, const ExecSection &sec,
   llvm::BasicBlock *block = build_start_block(func, pc);
   block_map_[pc] = block;
 
-  while (offset < sec.size) {
+  if (loaded_) {
+    auto stop = module_->getOrInsertFunction("check_stop", voidt, i64);
+    builder_->CreateCall(stop, mem_base_ssa_);
+  }
+  uint32_t word = 0;
+  while (loaded_ || offset < sec.size) {
     pc = sec.addr + offset;
-    uint32_t word = *reinterpret_cast<const uint32_t *>(&sec.data[offset]);
+    const uint32_t prev = word;
+    if (loaded_) {
+      if (++translated_ > 65536)
+        throw std::runtime_error("CUDA translation limit exceeded");
+      if ((pc & 3) || pc > loaded_->size - 4 ||
+          !loaded_->validate(loaded_->user, pc, 4, SIMTSIM_REAL_FETCH)) {
+        build_trap(
+            pc & 3 ? INSTRUCTION_ADDRESS_MISALIGNED : INSTRUCTION_ACCESS_FAULT,
+            builder_->getInt64(pc));
+        builder_->CreateRetVoid();
+        return;
+      }
+      std::memcpy(&word, loaded_->backing + pc, sizeof(word));
+      if ((word & 0x7f) == 0x73 && (word & 0x7000) && build_loaded_csr(word)) {
+        offset += 4;
+        continue;
+      }
+    } else {
+      std::memcpy(&word, sec.data + offset, sizeof(word));
+    }
     decode(&inst, word);
+    if (loaded_) {
+      if ((word & 0x707f) == 0x0f) {  // FENCE
+        builder_->CreateFence(llvm::AtomicOrdering::SequentiallyConsistent);
+        build_pc_plus_4();
+        offset += 4;
+        continue;
+      }
+      unsigned funct3 = (word >> 12) & 7;
+      if ((word & 0xf800007f) == 0x2800002f && (funct3 == 2 || funct3 == 3)) {
+        // AMOCAS.W/D uses rd as both the expected value and the result.
+        auto *type = funct3 == 2 ? i32 : i64;
+        auto *ptr = build_memory_ptr(build_gpr_read(inst.rs1()), type, true);
+        auto *cmp =
+            builder_->CreateTruncOrBitCast(build_gpr_read(inst.rd()), type);
+        auto *val =
+            builder_->CreateTruncOrBitCast(build_gpr_read(inst.rs2()), type);
+        auto order = llvm::AtomicOrdering::SequentiallyConsistent;
+        auto *pair = builder_->CreateAtomicCmpXchg(
+            ptr, cmp, val, llvm::Align(1u << funct3), order, order);
+        auto *old = builder_->CreateExtractValue(pair, 0);
+        build_gpr_write(inst.rd(), builder_->CreateSExtOrTrunc(old, i64));
+        build_pc_plus_4();
+        offset += 4;
+        continue;
+      }
+      if (word != 0x100073 && !valid_compute_encoding(inst, word))
+        inst.set_type(UNDEF);
+      if ((word & 0x7f) == 0x53 && inst.rm() >= 4 && inst.rm() <= 6 &&
+          ((word >> 27) == 0x18 || (word >> 27) == 0x1a || (word >> 27) == 8))
+        inst.set_type(UNDEF);
+      if (inst.type() == FSA_BAR && word == 0x10102b) {
+        auto sync = module_->getOrInsertFunction("warp_barrier", voidt);
+        builder_->CreateCall(sync)->setConvergent();
+        build_pc_plus_4();
+        offset += 4;
+        continue;
+      }
+      if (inst.type() == EBREAK) {
+        build_trap(BREAKPOINT, builder_->getInt64(word));
+        builder_->CreateRetVoid();
+        return;
+      }
+    }
 #ifdef SIMTSIM_TRACE
     /* Shader modules link against aot_gfx.cu, which carries no probes */
     if (!gfx_ && inst.type() != GFX_ROP && inst.type() != GFX_TEX) {
@@ -2938,7 +3063,11 @@ void AOTCUDABuilder::compile_block(llvm::Function *func, const ExecSection &sec,
 #endif
     switch (get_inst_type(inst.type())) {
       case InstType::NORMAL:
-        build_instr(func, inst);
+        if (!build_instr(func, inst)) {
+          build_trap(ILLEGAL_INSTRUCTION, builder_->getInt64(word));
+          builder_->CreateRetVoid();
+          return;
+        }
         break;
       case InstType::JAL:
         terminator_with_target_uncond(func, inst, pc);
@@ -2949,6 +3078,12 @@ void AOTCUDABuilder::compile_block(llvm::Function *func, const ExecSection &sec,
         terminated = true;
         break;
       case InstType::JALR:
+        // Queue the static target of an AUIPC/JALR pair.
+        if (loaded_ && (prev & 0x7f) == 0x17 && inst.rs1() &&
+            ((prev >> 7) & 31) == inst.rs1()) {
+          auto target = pc - 4 + int32_t(prev & 0xfffff000) + inst.simm();
+          block_queue_.push(target & ~uint64_t{1});
+        }
         terminator_jalr(func, inst, pc);
         terminated = true;
         break;
@@ -2968,23 +3103,40 @@ void AOTCUDABuilder::compile_block(llvm::Function *func, const ExecSection &sec,
     }
   }
 
-  if (offset < sec.size) {
+  if (offset < sec.size ||
+      (loaded_ && (inst.type() == JAL || inst.type() == JALR) && inst.rd()))
     block_queue_.push(sec.addr + offset);
+}
+
+std::string AOTCUDABuilder::translate_loaded(
+    const SimtsimRealMemory &memory, const SimtsimKernelLaunch &launch) {
+  loaded_ = &memory;
+  auto *func = build_dispatch_func();
+  auto *lanes = builder_->getInt64(NUM_THREADS);
+  csrs_ = {{0x340, mscratch_ssa_},
+           {0xf14, mhartid_ssa_},
+           {0xfc0, builder_->CreateUDiv(mhartid_ssa_, lanes)},
+           {0xfd0, builder_->CreateURem(mhartid_ssa_, lanes)},
+           {0xfe0, lanes}};
+  for (unsigned id : {0xbc0, 0xbd0, 0xbd1, 0xbd2, 0xbf0, 0xbf1, 0xbf2, 0xbf4,
+                      0xbf5, 0xbf6, 0xbf8, 0xbf9, 0xbfa}) {
+    csrs_[id] = builder_->CreateAlloca(i64);
+    builder_->CreateStore(i64_0, csrs_[id]);
   }
+  block_queue_.push(launch.entry_pc);
+  if (launch.trampoline_pc) block_queue_.push(launch.trampoline_pc);
+  compile_pending(func, {});
+  build_dispatch_end(func, block_map_, unlinked_BB_);
+  verify_module();
+  optimize_module();
+  return dump_asm();
 }
 
 void AOTCUDABuilder::translate(const std::vector<ExecSection> &sections) {
   llvm::Function *dispatch_func = build_dispatch_func();
   for (const auto &sec : sections) {
     block_queue_.push(sec.addr);
-    while (!block_queue_.empty()) {
-      uint64_t pc = block_queue_.front();
-      block_queue_.pop();
-      if (block_map_.count(pc)) {
-        continue;
-      }
-      compile_block(dispatch_func, sec, pc);
-    }
+    compile_pending(dispatch_func, sec);
   }
 
   build_dispatch_end(dispatch_func, block_map_, unlinked_BB_);
