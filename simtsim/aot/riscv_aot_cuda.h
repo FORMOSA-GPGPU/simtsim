@@ -14,6 +14,7 @@
 #include "llvm/IR/LLVMContext.h"
 #include "llvm/IR/Module.h"
 #include "llvm/Target/TargetMachine.h"
+#include "real.h"
 #include "riscv_defs.h"
 #include "trace.h"
 
@@ -31,7 +32,7 @@ class AOTCUDABuilder {
   void optimize_module();
 
   /* build entry */
-  void build_instr(llvm::Function *func, const RVInstr &instr);
+  bool build_instr(llvm::Function *func, const RVInstr &instr);
 
   /* building util */
   llvm::Function *build_dispatch_func();
@@ -248,6 +249,8 @@ class AOTCUDABuilder {
   void verify_module();
   void print_module();
 
+  std::string translate_loaded(const SimtsimRealMemory &memory,
+                               const SimtsimKernelLaunch &launch);
   void translate(const std::vector<ExecSection> &sections);
   void finalize();
   const std::string &get_ptx_code() const;
@@ -358,6 +361,7 @@ class AOTCUDABuilder {
   };
   static InstType get_inst_type(InstrType type);
   static uint64_t get_branch_target(const RVInstr &inst, uint64_t pc);
+  void compile_pending(llvm::Function *func, const ExecSection &sec);
   void compile_block(llvm::Function *func, const ExecSection &sec,
                      uint64_t offset);
   void terminator_jalr(llvm::Function *func, const RVInstr &inst, uint64_t pc);
@@ -365,6 +369,13 @@ class AOTCUDABuilder {
                                    uint64_t pc);
   void terminator_with_target_uncond(llvm::Function *func, const RVInstr &inst,
                                      uint64_t pc);
+  llvm::Value *build_memory_ptr(llvm::Value *addr, llvm::Type *type,
+                                bool store);
+  void build_trap(unsigned cause, llvm::Value *value);
+  bool build_loaded_csr(uint32_t word);
+  const SimtsimRealMemory *loaded_ = nullptr;
+  unsigned translated_ = 0;
+  std::map<unsigned, llvm::Value *> csrs_;
   bool sremap_;
   std::queue<uint64_t> block_queue_;
   std::map<uint64_t, llvm::BasicBlock *> block_map_;

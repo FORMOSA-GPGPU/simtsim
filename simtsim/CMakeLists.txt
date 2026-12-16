@@ -104,7 +104,7 @@ if(HOST_HAS_AVX512_SIMD)
   target_link_libraries(aot_simd_dump PRIVATE simtsim)
 endif()
 if(HOST_HAS_CUDA)
-  list(APPEND USCSIM_SOURCES core/uscsim_cu.cc aot/riscv_aot_cuda.cc)
+  list(APPEND USCSIM_SOURCES core/uscsim_cu.cc core/nvptx_compiler.cc aot/riscv_aot_cuda.cc)
 endif()
 
 add_library(
