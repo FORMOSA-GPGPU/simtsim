@@ -7,11 +7,15 @@ static __device__ RealState &state(uint64_t base) {
   return *reinterpret_cast<RealState *>(base);
 }
 
+static __device__ void check_group(const RealState &s) {
+  const volatile Group &g = s.groups[blockIdx.x];
+  if (g.trapped) asm volatile("exit;");
+}
+
 extern "C" __device__ void check_stop(uint64_t base) {
   auto &s = state(base);
-  if (*reinterpret_cast<volatile uint32_t *>(s.stop) ||
-      *reinterpret_cast<volatile uint32_t *>(&s.groups[blockIdx.x].trapped))
-    asm volatile("exit;");
+  if (*reinterpret_cast<volatile uint32_t *>(s.stop)) asm volatile("exit;");
+  check_group(s);
 }
 
 extern "C" __device__ void guest_trap(uint64_t base, uint64_t cause,
@@ -30,6 +34,8 @@ extern "C" __device__ uint64_t checked_address(uint64_t base, uint64_t addr,
                                                uint32_t store) {
   if (addr & (width - 1)) guest_trap(base, store ? 6 : 4, pc, addr);
   auto &s = state(base);
+  // A peer can trap between block entry and a store or atomic.
+  if (store) check_group(s);
   const auto &r = s.resources;
   constexpr uint32_t threads = 16 * SIMTSIM_WARP_SIZE;
   uint64_t stack_size = uint64_t{threads} * r.stack_bytes_per_thread;

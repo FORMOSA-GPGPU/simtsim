@@ -334,6 +334,14 @@ void AOTCUDABuilder::build_gpr_write(int gpr, llvm::Value *val) {
 }
 
 void AOTCUDABuilder::build_pc_write(llvm::Value *val) {
+  // Report a misaligned target at the jump, before linking or dispatching it.
+  if (loaded_) {
+    auto *aligned = builder_->CreateICmpEQ(builder_->CreateAnd(val, 3), i64_0);
+    auto *next = build_cond_br(get_basic_block()->getParent(), aligned);
+    build_trap(INSTRUCTION_ADDRESS_MISALIGNED, val);
+    builder_->CreateRetVoid();
+    builder_->SetInsertPoint(next);
+  }
   if (suppress_pc_write_) {
     suppress_pc_write_ = false;
     return;
@@ -2741,7 +2749,7 @@ bool AOTCUDABuilder::build_instr(llvm::Function *func, const RVInstr &inst) {
 void AOTCUDABuilder::build_pc_plus_4() {
   llvm::Value *pc = build_pc_read();
   llvm::Value *new_pc = builder_->CreateAdd(pc, builder_->getInt64(4), "");
-  build_pc_write(new_pc);
+  builder_->CreateStore(new_pc, pc_alloca_);
 }
 
 llvm::BasicBlock *AOTCUDABuilder::get_basic_block() {

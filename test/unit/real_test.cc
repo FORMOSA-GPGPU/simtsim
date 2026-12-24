@@ -81,6 +81,28 @@ void test_mapped_device() {
   grid.args_addr = 0;
   expect("denied write", launch(), SIMTSIM_RUN_GUEST_TRAP);
   expect("store access fault", trap.mcause, 7);
+  // Only hart 0 faults at 0xfc. No hart may add to args after fsa.bar.
+  uint32_t group[] = {0xf14020f3, 0x00209093, 0x0fc0a103, 0x102b,
+                      0x20000113, 0x0011202f, ecall};
+  std::memcpy(memory + entry, group, sizeof(group));
+  std::memset(memory + args, 0, sizeof(sum));
+  expect("group trap", launch(), SIMTSIM_RUN_GUEST_TRAP);
+  expect("load access fault", trap.mcause, 5);
+  std::memcpy(&sum, memory + args, sizeof(sum));
+  expect("no writes after trap", sum, 0);
+
+  uint32_t branch[] = {0x00001163, ecall};  // bne x0, x0, +2
+  std::memcpy(memory + entry, branch, sizeof(branch));
+  expect("untaken misaligned branch", launch(), SIMTSIM_RUN_OK);
+  // JAL, JALR (low bit cleared), and taken BEQ all target entry + 2.
+  for (uint32_t jump : {0x0020006fu, 0x10300067u, 0x00000163u}) {
+    std::memcpy(memory + entry, &jump, sizeof(jump));
+    expect("misaligned target", launch(), SIMTSIM_RUN_GUEST_TRAP);
+    expect("instruction address misaligned", trap.mcause, 0);
+    expect("jump PC", trap.mepc, entry);
+    expect("jump target", trap.mtval, entry + 2);
+  }
+
   // Call a clock reader through AUIPC/JALR. Its entry has no direct branch.
   uint32_t call[] = {0x00000097, 0x00c080e7, ecall, 0xc0002173, 0x00008067};
   std::memcpy(memory + entry, call, sizeof(call));
