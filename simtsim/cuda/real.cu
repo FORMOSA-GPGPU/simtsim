@@ -1,3 +1,5 @@
+#include <cuda/atomic>
+
 #include "cuda/aot_sim.cu"
 #include "real_cuda.h"
 
@@ -8,8 +10,9 @@ static __device__ RealState &state(uint64_t base) {
 }
 
 static __device__ void check_group(const RealState &s) {
-  const volatile Group &g = s.groups[blockIdx.x];
-  if (g.trapped) asm volatile("exit;");
+  cuda::atomic_ref<const uint32_t, cuda::thread_scope_device> trapped(
+      s.groups[blockIdx.x].trapped);
+  if (trapped.load(cuda::memory_order_relaxed)) asm volatile("exit;");
 }
 
 extern "C" __device__ void check_stop(uint64_t base) {
