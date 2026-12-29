@@ -6,10 +6,14 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <new>
 #include <optional>
+#include <span>
 #include <stdexcept>
+#include <string_view>
 
 #include "aot_helper_registry.h"
 #include "aot_softfloat_helper.h"
@@ -20,11 +24,20 @@
 #include "simt.h"
 #include "wginfo.h"
 
+#ifdef SIMTSIM_REAL_CUDA
+#include "real_cuda.h"
+#endif
+
 struct SimtsimLoadedDevice {
   SimtsimRealMemory memory;
   SimtsimRealResources resources;
   uint64_t cycle = 0;
   std::atomic<bool> stop_requested{false};
+  std::span<const SimtsimRealRegion> regions{};
+  std::unique_ptr<uint8_t, decltype(&std::free)> host{nullptr, std::free};
+#ifdef SIMTSIM_REAL_CUDA
+  std::unique_ptr<cuda::RealDevice> cuda;
+#endif
 };
 
 namespace {
@@ -249,12 +262,10 @@ struct Dispatch : SimtsimRealMemory {
 
 }  // namespace
 
-SimtsimLoadedDevice *simtsim_create_loaded_device(
+static SimtsimLoadedDevice *create_device(
     const SimtsimRealMemory *memory, const SimtsimRealResources *resources) {
-  if (!memory || !memory->backing || !resources ||
-      (reinterpret_cast<uintptr_t>(memory->backing) & 7) ||
-      memory->size > PTRDIFF_MAX || resources->wginfo_size < sizeof(WGInfo) ||
-      (resources->wginfo_addr & 7) ||
+  if (!resources || memory->size > PTRDIFF_MAX ||
+      resources->wginfo_size < sizeof(WGInfo) || (resources->wginfo_addr & 7) ||
       !fits(resources->wginfo_addr, resources->wginfo_size, memory->size) ||
       !fits(resources->local_mem_base, resources->local_mem_size,
             memory->size) ||
@@ -265,8 +276,65 @@ SimtsimLoadedDevice *simtsim_create_loaded_device(
   return new (std::nothrow) SimtsimLoadedDevice{*memory, *resources};
 }
 
+SimtsimLoadedDevice *simtsim_create_loaded_device(
+    const SimtsimRealMemory *memory, const SimtsimRealResources *resources) {
+  if (!memory || !memory->backing ||
+      (reinterpret_cast<uintptr_t>(memory->backing) & 7))
+    return nullptr;
+  return create_device(memory, resources);
+}
+
+SimtsimLoadedDevice *simtsim_create_mapped_device(
+    uint8_t **backing, uint64_t size, const SimtsimRealResources *resources,
+    const SimtsimRealRegion *regions, uint32_t count) try {
+  if (!backing || !regions || !count) return nullptr;
+  *backing = nullptr;
+  SimtsimRealMemory memory{nullptr, size};
+  std::unique_ptr<SimtsimLoadedDevice> device(
+      create_device(&memory, resources));
+  if (!device) return nullptr;
+  device->regions = {regions, count};
+  for (auto r : device->regions)
+    if (!fits(r.base, r.size, size)) return nullptr;
+  device->memory.user = device.get();
+  device->memory.validate = [](void *user, uint64_t addr, uint32_t width,
+                               SimtsimRealAccess access) -> int {
+    auto &d = *static_cast<SimtsimLoadedDevice *>(user);
+    for (auto r : d.regions)
+      if (fits(addr - r.base, width, r.size)) return true;
+    return access != SIMTSIM_REAL_FETCH &&
+           fits(addr - d.resources.local_mem_base, width,
+                d.resources.local_mem_size);
+  };
+
+  const char *env = std::getenv("SIMTSIM_CONFIG");
+  std::string_view config = env ? env : "";
+  if (config.empty() || config == "aot") {
+    device->host.reset(static_cast<uint8_t *>(std::calloc(1, size)));
+    *backing = device->host.get();
+#ifdef SIMTSIM_REAL_CUDA
+  } else if (config == "aot,cuda" || config == "cuda,aot") {
+    device->cuda = std::make_unique<cuda::RealDevice>();
+    *backing = device->cuda->init(size, *resources, device->regions);
+#endif
+  } else {
+    std::fprintf(stderr, "Unsupported REAL SIMTSIM_CONFIG=%s\n", env);
+    return nullptr;
+  }
+  if (!*backing) return nullptr;
+  device->memory.backing = *backing;
+  return device.release();
+} catch (const std::exception &e) {
+  std::fprintf(stderr, "SIMTSim device creation failed: %s\n", e.what());
+  return nullptr;
+}
+
 void simtsim_request_stop(SimtsimLoadedDevice *device) {
-  if (device) device->stop_requested.store(true, std::memory_order_relaxed);
+  if (!device) return;
+  device->stop_requested.store(true, std::memory_order_relaxed);
+#ifdef SIMTSIM_REAL_CUDA
+  if (device->cuda) device->cuda->stop();
+#endif
 }
 
 void simtsim_destroy_loaded_device(SimtsimLoadedDevice *device) {
@@ -327,6 +395,10 @@ SimtsimRunResult simtsim_launch_loaded_kernel(SimtsimLoadedDevice *device,
     if (!valid_access(memory, resources.wginfo_addr, sizeof(info),
                       SIMTSIM_REAL_STORE))
       return SIMTSIM_RUN_ENGINE_ERROR;
+#ifdef SIMTSIM_REAL_CUDA
+    if (device->cuda)
+      return device->cuda->launch(memory, *launch, info, first_trap);
+#endif
     SimtsimRealStats unused{};
     Dispatch dispatch(*device, stats ? *stats : unused);
     bool trapped = false;

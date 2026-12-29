@@ -53,6 +53,29 @@ target_link_libraries(
   real
   PRIVATE fmt::fmt softfloat::softfloat ${real_llvm_libs}
 )
+option(SIMTSIM_REAL_CUDA "Enable CUDA AOT in the REAL library" OFF)
+if(SIMTSIM_REAL_CUDA)
+  find_package(CUDAToolkit REQUIRED)
+  find_program(XXD xxd REQUIRED)
+  llvm_map_components_to_libnames(real_cuda_libs NVPTX mc)
+  add_custom_command(
+    OUTPUT real_ptx.h
+    COMMAND ${CUDAToolkit_NVCC_EXECUTABLE} --ptx -rdc=true -arch=compute_75
+            -std=c++17 -I${CMAKE_CURRENT_SOURCE_DIR}/simtsim
+            -I${CMAKE_CURRENT_SOURCE_DIR}/simtsim/core
+            ${CMAKE_CURRENT_SOURCE_DIR}/simtsim/cuda/real.cu -o real.ptx
+    COMMAND ${XXD} -i real.ptx real_ptx.h
+    DEPENDS simtsim/cuda/real.cu simtsim/cuda/aot_sim.cu simtsim/real_cuda.h
+            simtsim/real.h simtsim/core/types.h
+    VERBATIM
+  )
+  target_sources(real PRIVATE simtsim/real_cuda.cc simtsim/core/nvptx_compiler.cc simtsim/aot/riscv_aot_cuda.cc
+                              real_ptx.h)
+  target_compile_definitions(real PRIVATE SIMTSIM_REAL_CUDA)
+  target_include_directories(real PRIVATE ${CMAKE_CURRENT_BINARY_DIR})
+  target_link_libraries(real PRIVATE CUDA::cuda_driver ${real_cuda_libs})
+endif()
+
 set(real_exports "${CMAKE_CURRENT_LIST_DIR}/Real.map")
 set_property(
   TARGET real
